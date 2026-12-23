@@ -106,7 +106,7 @@ The CLI also manipulates a durable per-directory store, so a create in one invoc
 + Optional: CUDA (12.x or newer) to enable the cuda feature. The CUDA runtime library is loaded dynamically, so no link-time CUDA dependency is required.
 ## Testing
 
-`cargo test` runs the full suite: 128 unit tests, 10 integration tests, 36 hardening tests, and a real multi-process coordinator+node TCP test. It covers property, concurrency, persistence, corruption, failure, and recovery behavior.
+`cargo test` runs the full suite: 131 unit tests, 10 integration tests, 46 hardening tests, and a real multi-process coordinator+node TCP test. It covers property, concurrency, persistence, corruption, failure, and recovery behavior.
 
 ## License
 

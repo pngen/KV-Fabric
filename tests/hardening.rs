@@ -12,11 +12,12 @@ use kvfabric::compat::CompatibilitySpec;
 use kvfabric::config::{Config, NamespaceQuota};
 use kvfabric::coordinator::Coordinator;
 use kvfabric::error::ErrorKind;
-use kvfabric::id::{Generation, NodeId, ObjectId, Token};
+use kvfabric::id::{Generation, NodeId, ObjectId, PrefixId, Token};
 use kvfabric::lease::LeaseKind;
 use kvfabric::lifecycle::{LifecycleState, PersistenceState, ResidencyState};
-use kvfabric::metadata::KvMetadata;
+use kvfabric::metadata::{token_digest, KvMetadata};
 use kvfabric::node::NodeRuntime;
+use kvfabric::persistence::DirLock;
 use kvfabric::protocol::{self, read_frame, write_frame, Op};
 use kvfabric::storage::{StorageStore, TierStore};
 use kvfabric::time::MockClock;
@@ -235,6 +236,36 @@ fn an_import_never_replaces_newer_state() {
 }
 
 #[test]
+fn an_import_with_other_content_needs_a_newer_generation() {
+    let dir = TempDir::new("import-content");
+    let src = node(1, &dir.path().join("src"));
+    let dst = node(2, &dir.path().join("dst"));
+    let id = build(&src, 1, &[b"other"]);
+    build(&dst, 1, &[b"block"]);
+    let mut meta = src.object_metadata(id).unwrap();
+    let refused = dst.import_object(&meta, src.export_blocks(id).unwrap()).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::StaleGeneration);
+    assert_eq!(dst.export_blocks(id).unwrap()[&0], b"block");
+    meta.generation = Generation::new(2);
+    dst.import_object(&meta, src.export_blocks(id).unwrap()).unwrap();
+}
+
+#[test]
+fn an_object_without_an_intact_copy_is_not_reported_durable() {
+    let dir = TempDir::new("false-durable");
+    let n = node(1, dir.path());
+    let id = build(&n, 1, &[b"block"]);
+    n.persist(id).unwrap();
+    damage_blocks(dir.path());
+    assert_eq!(n.restore(id).unwrap_err().kind(), ErrorKind::Integrity);
+    // The store still lists the damaged copy, and the intact one is gone.
+    n.reclaim(id).unwrap();
+    assert_eq!(n.persist(id).unwrap_err().kind(), ErrorKind::Rejected);
+    assert_ne!(n.object_metadata(id).unwrap().persistence, PersistenceState::Durable);
+    assert!(!is_hit(&n, id), "an object without any intact copy was found");
+}
+
+#[test]
 fn a_namespace_stays_within_its_quota() {
     let dir = TempDir::new("quota");
     let mut cfg = config();
@@ -281,6 +312,52 @@ fn other_content_never_shares_a_block_file() {
     let second = build(&b, 1, &[b"other content"]);
     assert_eq!(first, second);
     assert_ne!(a.object_metadata(first).unwrap().block_ids, b.object_metadata(second).unwrap().block_ids);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_refused_commit_leaves_the_stored_copy_as_it_was() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = TempDir::new("refused-commit");
+    let store = dir.path().join("a");
+    let n = node(1, &store);
+    let id = build(&n, 1, &[b"first"]);
+    n.persist(id).unwrap();
+    let other = node(2, &dir.path().join("b"));
+    build(&other, 1, &[b"second"]);
+    let mut newer = other.object_metadata(id).unwrap();
+    newer.generation = Generation::new(2);
+    n.import_object(&newer, other.export_blocks(id).unwrap()).unwrap();
+    {
+        // While another process reads the manifest it cannot be replaced.
+        let _reader = std::fs::OpenOptions::new().read(true).share_mode(1).open(store.join("manifest")).unwrap();
+        assert!(n.persist(id).is_err());
+    }
+    drop(n);
+    let n = node(1, &store);
+    assert_eq!(n.object_metadata(id).unwrap().generation, Generation::one(), "a refused commit came back");
+    assert_eq!(n.export_blocks(id).unwrap()[&0], b"first");
+}
+
+#[test]
+fn damaged_metadata_is_detected() {
+    let dir = TempDir::new("damaged-meta");
+    let id = {
+        let n = node(1, dir.path());
+        let id = build(&n, 1, &[b"block"]);
+        n.persist(id).unwrap();
+        id
+    };
+    // One changed byte moves the object to namespace "nt".
+    let path = dir.path().join("meta").join(format!("{}.meta", id));
+    let mut data = std::fs::read(&path).unwrap();
+    let namespace = 4 + 16 + 8 + 4;
+    assert_eq!(&data[namespace..namespace + 2], b"ns");
+    data[namespace + 1] = b't';
+    std::fs::write(&path, data).unwrap();
+    let n = node(1, dir.path());
+    assert_eq!(n.object_count(), 0, "an object was recovered into another namespace");
+    assert_eq!(n.snapshot().integrity_failures, 1);
 }
 
 #[test]
@@ -414,6 +491,113 @@ fn a_write_lease_of_an_earlier_boot_does_not_block_the_owner() {
     assert_eq!(c.lease_count(object.object_id), 1);
 }
 
+#[test]
+fn a_lease_of_the_previous_owner_does_not_block_the_new_one() {
+    let c = coordinator(None);
+    let object = committed(1);
+    register(&c, 1, 0xaa);
+    register(&c, 2, 0xcc);
+    c.register_object(&object, NodeId(1), 0xaa).unwrap();
+    let _ = c.acquire_lease(object.object_id, NodeId(1), 0xaa, LeaseKind::Write, 600).unwrap();
+    // Node 1 restarts, and node 2 claims the object with its replica.
+    register(&c, 1, 0xbb);
+    c.register_object(&object, NodeId(2), 0xcc).unwrap();
+    let _ = c.acquire_lease(object.object_id, NodeId(2), 0xcc, LeaseKind::Write, 600).unwrap();
+    assert_eq!(c.lease_count(object.object_id), 1);
+}
+
+#[test]
+fn an_object_is_not_taken_from_its_owner() {
+    let c = coordinator(None);
+    let object = committed(1);
+    register(&c, 1, 0xaa);
+    register(&c, 2, 0xcc);
+    c.register_object(&object, NodeId(1), 0xaa).unwrap();
+    let mut newer = object.clone();
+    newer.generation = Generation::new(2);
+    newer.content_digest = [9u8; 32];
+    assert_eq!(c.register_object(&newer, NodeId(2), 0xcc).unwrap_err().kind(), ErrorKind::Unauthorized);
+    assert_eq!(c.owner_of(object.object_id).map(|(n, _, _)| n), Some(NodeId(1)));
+    c.register_object(&newer, NodeId(1), 0xaa).unwrap();
+}
+
+#[test]
+fn a_newer_generation_is_only_found_by_its_own_tokens() {
+    let c = coordinator(None);
+    register(&c, 1, 0xaa);
+    let mut object = committed(1);
+    object.token_count = 2;
+    object.token_digest = token_digest(&[1, 2]);
+    c.register_object(&object, NodeId(1), 0xaa).unwrap();
+    c.index_prefix(&[1, 2], object.object_id).unwrap();
+    object.generation = Generation::new(2);
+    object.content_digest = [9u8; 32];
+    object.token_digest = token_digest(&[3, 4]);
+    c.register_object(&object, NodeId(1), 0xaa).unwrap();
+    c.index_prefix(&[3, 4], object.object_id).unwrap();
+    assert!(c.lookup("ns", &object.compat_key, &[1, 2]).is_none(), "state of other tokens was found");
+    assert!(c.lookup("ns", &object.compat_key, &[3, 4]).is_some());
+}
+
+#[test]
+fn a_prefix_id_of_a_node_does_not_reach_the_index() {
+    let c = coordinator(None);
+    register(&c, 1, 0xaa);
+    let add = |id: u128, tokens: &[Token]| {
+        let mut object = committed(id);
+        object.token_count = tokens.len() as u32;
+        c.register_object(&object, NodeId(1), 0xaa).unwrap();
+        c.index_prefix(tokens, object.object_id).unwrap();
+    };
+    let retire = |id: u128| c.retire_object(ObjectId::from_u128(id), NodeId(1), 0xaa).unwrap();
+    add(1, &[1, 2, 3]);
+    add(2, &[9]);
+    retire(1);
+    add(3, &[1]);
+    // Registered with the prefix id it has at its node, and never indexed here.
+    let mut object = committed(4);
+    object.prefix_id = Some(PrefixId::from_u64(4));
+    c.register_object(&object, NodeId(1), 0xaa).unwrap();
+    retire(4);
+    add(5, &[5, 6]);
+    add(6, &[7, 8]);
+    let found = |tokens: &[Token]| c.lookup("ns", &object.compat_key, tokens).map(|m| (m.token_len, m.candidates[0].object_id.to_u128()));
+    assert_eq!(found(&[5, 8]), None, "state of other tokens was found");
+    assert_eq!(found(&[5, 6]), Some((2, 5)));
+    assert_eq!(found(&[7, 8]), Some((2, 6)));
+}
+
+#[test]
+fn no_lease_is_granted_while_an_object_moves() {
+    let dir = TempDir::new("lease-move");
+    let c = coordinator(Some(dir.path()));
+    register(&c, 1, 0xaa);
+    register(&c, 2, 0xcc);
+    let mut both = 0;
+    for round in 1..=40u64 {
+        let object = committed(round as u128);
+        let id = object.object_id;
+        c.register_object(&object, NodeId(1), 0xaa).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let (moved, leased) = std::thread::scope(|s| {
+            let mover = s.spawn(|| {
+                start.wait();
+                c.migrate_commit(id, NodeId(2), 0xcc, Generation::new(2), NodeId(1), 0xaa).is_ok()
+            });
+            start.wait();
+            // Each round a little later, to meet the write of the snapshot.
+            let asked = Instant::now();
+            while asked.elapsed() < Duration::from_micros(20 * round) {
+                std::hint::spin_loop();
+            }
+            let leased = c.acquire_lease(id, NodeId(1), 0xaa, LeaseKind::Read, 600).is_ok();
+            (mover.join().unwrap(), leased)
+        });
+        both += usize::from(moved && leased);
+    }
+    assert_eq!(both, 0, "objects were moved although their owner had just got a read lease");
+}
+
 // ---------------- facade and migration ----------------
 
 #[test]
@@ -428,6 +612,25 @@ fn a_leased_object_is_neither_moved_nor_reclaimed() {
     assert_eq!(f.retire(id).unwrap_err().kind(), ErrorKind::Busy);
     assert_eq!(f.node(1).unwrap().object_count(), 0);
     f.verify(id).unwrap();
+}
+
+#[test]
+fn no_lease_is_granted_while_an_object_is_retired() {
+    let dir = TempDir::new("lease-retire");
+    let f = fabric(dir.path(), 1);
+    let id = commit(&f, &TOKENS);
+    let owner = f.node(0).unwrap();
+    // Another process uses the store, so the retirement has to wait half-way.
+    let store = DirLock::try_acquire(&dir.path().join("node-0"), "commit.lock").unwrap();
+    let (retired, leased) = std::thread::scope(|s| {
+        let retire = s.spawn(|| f.retire(id).is_ok());
+        std::thread::sleep(Duration::from_millis(300));
+        let lease = s.spawn(|| f.coordinator().acquire_lease(id, owner.id(), owner.boot_id, LeaseKind::Read, 600).is_ok());
+        std::thread::sleep(Duration::from_millis(300));
+        drop(store);
+        (retire.join().unwrap(), lease.join().unwrap())
+    });
+    assert!(!(retired && leased), "a leased object was retired");
 }
 
 #[test]

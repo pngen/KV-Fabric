@@ -98,13 +98,6 @@ impl KvFabric {
         self.holder(object_id).object_metadata(object_id)
     }
 
-    fn require_not_leased(&self, object_id: ObjectId) -> KvResult<()> {
-        if self.coord.is_leased(object_id) {
-            return Err(KvError::busy("object is actively leased"));
-        }
-        Ok(())
-    }
-
     pub fn coordinator(&self) -> &Coordinator { &self.coord }
     pub fn options(&self) -> &KvFabricOptions { &self.opts }
     pub fn node_count(&self) -> usize { self.nodes.len() }
@@ -203,23 +196,23 @@ impl KvFabric {
     pub fn verify(&self, object_id: ObjectId) -> KvResult<()> { self.holder(object_id).verify(object_id) }
 
     pub fn reclaim(&self, object_id: ObjectId) -> KvResult<()> {
-        self.require_not_leased(object_id)?;
-        self.holder(object_id).reclaim(object_id)
+        self.coord.while_unleased(object_id, || self.holder(object_id).reclaim(object_id))
     }
 
     /// Retire an object everywhere: its replicas, its owner's copy and the
     /// ownership record.
     pub fn retire(&self, object_id: ObjectId) -> KvResult<()> {
-        self.require_not_leased(object_id)?;
-        let owner = self.holder(object_id);
-        for node in self.nodes.iter().filter(|n| n.id() != owner.id() && n.object_metadata(object_id).is_some()) {
-            node.retire(object_id)?;
-        }
-        owner.retire(object_id)?;
-        match self.coord.retire_object(object_id, owner.id(), owner.boot_id) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
+        self.coord.while_unleased(object_id, || {
+            let owner = self.holder(object_id);
+            for node in self.nodes.iter().filter(|n| n.id() != owner.id() && n.object_metadata(object_id).is_some()) {
+                node.retire(object_id)?;
+            }
+            owner.retire(object_id)?;
+            match self.coord.forget_object(object_id, owner.id(), owner.boot_id) {
+                Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        })
     }
 
     /// Micro-replica: copy a persisted object to a secondary node.

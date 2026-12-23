@@ -175,7 +175,8 @@ pub fn plan(input: &PlanInput) -> Plan {
     }
 
     // Reject when nothing is better than a threshold and reuse value is tiny.
-    if input.expected_reuse == 0 && input.recompute_cost == u64::MAX {
+    let nothing_else = candidates.iter().all(|c| matches!(c.0, Decision::Recompute | Decision::Wait));
+    if nothing_else && input.expected_reuse == 0 && input.recompute_cost == u64::MAX {
         candidates = vec![(Decision::Reject, u64::MAX, "unreusable and unprecomputable".into())];
     }
 
@@ -277,6 +278,19 @@ mod tests {
     #[test]
     fn deterministic_for_same_input() {
         assert_eq!(plan(&resident()), plan(&resident()));
+    }
+
+    #[test]
+    fn a_usable_copy_is_never_rejected() {
+        // No reuse is predicted and nothing can recompute the state, but it is
+        // there.
+        let mut i = PlanInput { current_residency: ResidencyState::HostResident, ..Default::default() };
+        assert_eq!(plan(&i).decision, Decision::ReuseInPlace);
+        i.current_residency = ResidencyState::Reclaimable;
+        assert_eq!(plan(&i).decision, Decision::Reject);
+        i.has_storage_copy = true;
+        i.restore_cost = 100;
+        assert_eq!(plan(&i).decision, Decision::Restore);
     }
 
     #[test]

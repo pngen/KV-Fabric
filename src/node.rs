@@ -515,6 +515,9 @@ impl NodeRuntime {
             if previous.meta.generation > meta.generation {
                 return Err(KvError::stale_generation("a newer generation of the object is present"));
             }
+            if previous.meta.generation == meta.generation && previous.meta.content_digest != meta.content_digest {
+                return Err(KvError::stale_generation("other content needs a newer generation"));
+            }
         }
         let usage = Usage { objects: 1, bytes: meta.byte_size, blocks: ordered.len() as u64 };
         self.check_quota(&objects, &meta.namespace, meta.object_id, usage)?;
@@ -645,9 +648,10 @@ impl NodeRuntime {
                 refs.push((bid, payload.as_slice()));
             }
             self.durable.store_object(&meta, &refs)?;
-        } else if !(blocks.is_empty() && self.durable.contains(object_id)) {
+        } else if !(blocks.is_empty() && meta.persistence == PersistenceState::Durable && self.durable.contains(object_id)) {
             // Without a complete resident copy there is nothing to make
-            // durable; only an object that already is durable may pass.
+            // durable; only an object that already is durable may pass. The
+            // store may list a damaged copy of it, or one of other content.
             return Err(KvError::rejected("object has no complete resident copy to persist"));
         }
         let mut owned = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;

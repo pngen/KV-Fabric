@@ -186,9 +186,11 @@ impl KvMetadata {
         self.token_end >= token_count_target
     }
 
-    /// Recompute the manifest anchor from metadata bytes + content digest.
+    /// Recompute the manifest anchor from metadata bytes + content digest. The
+    /// anchor does not cover itself.
     pub fn recompute_manifest_anchor(&self) -> [u8; 32] {
-        crate::integrity::manifest_anchor(&self.encode(), &self.content_digest)
+        let plain = KvMetadata { manifest_anchor: [0u8; 32], ..self.clone() };
+        crate::integrity::manifest_anchor(&plain.encode(), &self.content_digest)
     }
 
     /// Validate internal consistency. Returns an error on any corruption, and

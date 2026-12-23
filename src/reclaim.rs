@@ -66,7 +66,7 @@ pub struct ReclaimDecision {
 /// Select the best victims to free at least target_bytes. Deterministic.
 ///
 /// Selection order: skip protected/leased/active; then prefer low value, old
-/// last_access, high recompute cost (cheap to recompute -> reclaim). Within a
+/// last_access, low recompute cost (cheap to recompute -> reclaim). Within a
 /// tier, actions are chosen to best preserve durable value.
 pub fn select(candidates: &[Candidate], target_bytes: u64) -> Vec<ReclaimDecision> {
     let mut eligible: Vec<&Candidate> = candidates
@@ -74,11 +74,13 @@ pub fn select(candidates: &[Candidate], target_bytes: u64) -> Vec<ReclaimDecisio
         .filter(|c| !c.protected && !c.is_leased && c.ref_count == 0)
         .collect();
 
-    // Deterministic sort: value ascending, then last_access ascending, then id.
+    // Deterministic sort: value ascending, then last_access ascending, then
+    // the cheapest to reconstruct, then id.
     eligible.sort_by(|a, b| {
         a.value
             .cmp(&b.value)
             .then(a.last_access_epoch.cmp(&b.last_access_epoch))
+            .then(a.recompute_cost.cmp(&b.recompute_cost))
             .then(a.object_id.cmp(&b.object_id))
     });
 
@@ -158,6 +160,16 @@ mod tests {
         assert_eq!(picked.len(), 2);
         let total: u64 = picked.iter().map(|p| p.bytes_freed).sum();
         assert!(total >= 50);
+    }
+
+    #[test]
+    fn of_equal_objects_the_cheapest_to_reconstruct_goes_first() {
+        let mut cs = vec![
+            cand(1, 5, 10, 0, false, false, true, 10),
+            cand(2, 5, 10, 0, false, false, true, 10),
+        ];
+        cs[0].recompute_cost = 1000;
+        assert_eq!(select(&cs, 10)[0].object_id, ObjectId::from_u128(2));
     }
 
     #[test]

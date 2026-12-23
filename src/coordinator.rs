@@ -59,7 +59,8 @@ pub struct Coordinator {
     leases: LeaseRegistry,
     snapshot_dir: Option<PathBuf>,
     /// Serializes the changes of the durable state. A change is written to the
-    /// snapshot first and applied in memory only when that succeeded.
+    /// snapshot first and applied in memory only when that succeeded. A lease is
+    /// granted under it too, so none appears while an object is being moved.
     change_lock: Mutex<()>,
     rng: Mutex<crate::rng::Xoshiro256>,
 }
@@ -170,9 +171,10 @@ impl Coordinator {
     /// Record the ownership of a committed object.
     ///
     /// An object is accepted when its generation is newer than the recorded
-    /// one. The same content is also accepted again when the recorded owner
-    /// lost its authority, which every restart causes: the claiming node then
-    /// becomes the owner, at the recorded generation or a newer one.
+    /// one, unless another node has authority over it: that one hands it over
+    /// by migration. The same content is also accepted again when the recorded
+    /// owner lost its authority, which every restart causes: the claiming node
+    /// then becomes the owner, at the recorded generation or a newer one.
     pub fn register_object(&self, meta: &KvMetadata, owner: NodeId, owner_boot: u128) -> KvResult<()> {
         use LifecycleState::{Constructing, Invalid, Quarantined, Retired};
         if matches!(meta.lifecycle, Constructing | Invalid | Quarantined | Retired) {
@@ -180,6 +182,7 @@ impl Coordinator {
         }
         meta.validate()?;
         let _change = self.change_lock.lock().map_err(|_| KvError::internal("change lock poisoned"))?;
+        let mut new_owner = false;
         let state = {
             // Ownership is only recorded for the boot the node is registered
             // with now (the registry is always locked before the objects).
@@ -189,6 +192,8 @@ impl Coordinator {
             let mut state = ObjectState { meta: meta.clone(), owner, owner_boot, authority_epoch: self.epoch() };
             state.meta.owner = owner;
             state.meta.owner_boot_id = owner_boot;
+            // The prefix id of the node means nothing in the index kept here.
+            state.meta.prefix_id = None;
             if let Some(existing) = objects.get(&meta.object_id) {
                 if existing.meta.generation >= meta.generation {
                     if existing.meta.content_digest != meta.content_digest {
@@ -201,12 +206,26 @@ impl Coordinator {
                         return Err(KvError::stale_generation("object generation not newer"));
                     }
                     state.meta.generation = existing.meta.generation;
+                } else if existing.owner != owner && self.owner_is_current(&nodes, existing) {
+                    return Err(KvError::unauthorized("another node owns the object"));
                 }
+                let (old, new) = (&existing.meta, &mut state.meta);
+                if old.namespace == new.namespace && old.compat_key == new.compat_key
+                    && old.token_count == new.token_count && old.token_digest == new.token_digest
+                {
+                    new.prefix_id = old.prefix_id;
+                }
+                new_owner = existing.owner != owner || existing.owner_boot != owner_boot;
             }
             self.check_quota(&objects, &state.meta)?;
             state
         };
-        self.commit_change(meta.object_id, Some(state))
+        self.commit_change(meta.object_id, Some(state))?;
+        if new_owner {
+            // Leases end with the ownership they were granted for.
+            self.leases.drop_object(meta.object_id);
+        }
+        Ok(())
     }
 
     /// Refuse an object that takes its namespace over the quota.
@@ -224,8 +243,8 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Make one change of the object table durable, then visible. The caller
-    /// holds the change lock.
+    /// Make one change of the object table durable, then visible, together with
+    /// the prefix index. The caller holds the change lock.
     fn commit_change(&self, object_id: ObjectId, state: Option<ObjectState>) -> KvResult<()> {
         if self.snapshot_dir.is_some() {
             let mut next = self.objects_list();
@@ -234,16 +253,25 @@ impl Coordinator {
             self.write_snapshot(&next)?;
         }
         let mut objects = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
-        match state {
+        let (generation, indexed) = state.as_ref().map(|st| (st.meta.generation, st.meta.prefix_id)).unwrap_or_default();
+        let previous = match state {
             Some(st) => objects.insert(object_id, st),
             None => objects.remove(&object_id),
         };
+        if let Some(old) = previous.map(|st| st.meta) {
+            match old.prefix_id {
+                Some(id) if indexed == Some(id) => self.prefixes.set_generation(&old.namespace, &old.compat_key, id, object_id, generation),
+                Some(id) => self.prefixes.remove(&old.namespace, &old.compat_key, id, object_id),
+                None => {}
+            }
+        }
         Ok(())
     }
 
     /// Index a registered object under the token sequence it was committed for.
     /// The index is not part of the snapshot: it is rebuilt after a restart.
     pub fn index_prefix(&self, tokens: &[Token], object_id: ObjectId) -> KvResult<()> {
+        let _change = self.change_lock.lock().map_err(|_| KvError::internal("change lock poisoned"))?;
         let mut objects = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
         let st = objects.get_mut(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
         if st.meta.matches_tokens(tokens) == Some(false) {
@@ -267,13 +295,25 @@ impl Coordinator {
     /// Forget an object that its owner retired.
     pub fn retire_object(&self, object_id: ObjectId, caller: NodeId, caller_boot: u128) -> KvResult<()> {
         let _change = self.change_lock.lock().map_err(|_| KvError::internal("change lock poisoned"))?;
-        let meta = self.owned_by(object_id, caller, caller_boot)?;
+        self.forget_object(object_id, caller, caller_boot)
+    }
+
+    /// Like `retire_object`, for a caller that holds the change lock.
+    pub(crate) fn forget_object(&self, object_id: ObjectId, caller: NodeId, caller_boot: u128) -> KvResult<()> {
+        self.owned_by(object_id, caller, caller_boot)?;
         self.commit_change(object_id, None)?;
-        if let Some(prefix_id) = meta.prefix_id {
-            self.prefixes.remove(&meta.namespace, &meta.compat_key, prefix_id, object_id);
-        }
         self.leases.drop_object(object_id);
         Ok(())
+    }
+
+    /// Run `f` while nobody has a lease on the object, and grant none before it
+    /// is done. `f` runs under the change lock.
+    pub(crate) fn while_unleased<T>(&self, object_id: ObjectId, f: impl FnOnce() -> KvResult<T>) -> KvResult<T> {
+        let _change = self.change_lock.lock().map_err(|_| KvError::internal("change lock poisoned"))?;
+        if self.is_leased(object_id) {
+            return Err(KvError::busy("object is actively leased"));
+        }
+        f()
     }
 
     /// Metadata of an object, if `caller` is its owner with current authority.
@@ -295,6 +335,7 @@ impl Coordinator {
     /// to release it.
     pub fn acquire_lease(&self, object_id: ObjectId, holder: NodeId, boot: u128, kind: LeaseKind, ttl: u64) -> KvResult<Lease> {
         let epoch = self.epoch();
+        let _change = self.change_lock.lock().map_err(|_| KvError::internal("change lock poisoned"))?;
         // Authority: object must exist and be owned by this holder in this epoch.
         let nodes = self.nodes.read().map_err(|_| KvError::internal("nodes lock poisoned"))?;
         let objects = self.objects.read().map_err(|_| KvError::internal("objects lock poisoned"))?;
@@ -357,11 +398,7 @@ impl Coordinator {
         meta.generation = new_gen;
         meta.owner = new_owner;
         meta.owner_boot_id = new_owner_boot;
-        let (namespace, compat_key, prefix_id) = (meta.namespace.clone(), meta.compat_key, meta.prefix_id);
         self.commit_change(object_id, Some(ObjectState { meta, owner: new_owner, owner_boot: new_owner_boot, authority_epoch: self.epoch() }))?;
-        if let Some(prefix_id) = prefix_id {
-            self.prefixes.set_generation(&namespace, &compat_key, prefix_id, object_id, new_gen);
-        }
         // Leases end with the ownership they were granted for.
         self.leases.drop_object(object_id);
         Ok(())

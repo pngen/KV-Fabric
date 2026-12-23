@@ -140,14 +140,9 @@ fn block_path(root: &Path, block: BlockId) -> PathBuf {
     root.join(BLOCK_DIR).join(format!("{}.blk", block))
 }
 
-/// Block ids recorded in an object's metadata file, or `None` when the file
-/// exists but does not tell.
-fn block_ids_of(root: &Path, id: ObjectId) -> Option<Vec<BlockId>> {
-    match read_file(&meta_path(root, id)) {
-        Ok(bytes) => KvMetadata::decode(&bytes).ok().map(|meta| meta.block_ids),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
-        Err(_) => None,
-    }
+/// Where a commit keeps the metadata until the manifest lists it.
+fn next_meta_path(root: &Path, id: ObjectId) -> PathBuf {
+    root.join(META_DIR).join(format!("{}.meta.next", id))
 }
 
 /// What a start found in the durable store.
@@ -223,7 +218,15 @@ impl DurableStore {
             if manifest.iter().any(|o| o.object_id == meta.object_id && o.generation > meta.generation.get()) {
                 return Err(KvError::stale_generation("a newer generation of the object is already durable"));
             }
-            let before = block_ids_of(&self.root, meta.object_id).unwrap_or_default();
+            let stored = manifest.iter().find(|o| o.object_id == meta.object_id);
+            let before = match stored {
+                Some(entry) => {
+                    // This commit is about to reuse the second name.
+                    self.settle(entry)?;
+                    self.block_ids_of(entry).unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
             manifest.retain(|o| o.object_id != meta.object_id);
             manifest.push(ManifestEntry {
                 object_id: meta.object_id,
@@ -232,7 +235,7 @@ impl DurableStore {
                 block_count: meta.block_count,
             });
             let index = encode_manifest(&manifest)?;
-            let encoded = meta.encode();
+            let encoded = KvMetadata { manifest_anchor: meta.recompute_manifest_anchor(), ..meta.clone() }.encode();
             let mut incoming = encoded.len() as u64;
             for (bid, payload) in blocks {
                 if !before.contains(*bid) {
@@ -242,22 +245,30 @@ impl DurableStore {
             if self.used().saturating_add(incoming) > self.capacity {
                 return Err(KvError::capacity("storage capacity exceeded"));
             }
+            // The metadata of the stored copy stays until the manifest lists the
+            // new one: without it a refused commit would replace that copy.
+            let next = next_meta_path(&self.root, meta.object_id);
             let committed = (|| {
                 // Blocks first so a crash before the manifest cannot reference them.
                 for (bid, payload) in blocks {
                     atomic_write(&block_path(&self.root, **bid), payload)?;
                 }
-                atomic_write(&meta_path(&self.root, meta.object_id), &encoded)?;
+                atomic_write(&next, &encoded)?;
                 atomic_write(&self.root.join(MANIFEST), &index)
             })();
             match committed {
                 Ok(()) => {
+                    // Committed. What fails from here on is made up for later.
+                    if let Some(entry) = manifest.last() {
+                        let _ = self.settle(entry);
+                    }
                     let gone = before.into_iter().filter(|b| !meta.block_ids.contains(b)).collect();
                     self.remove_unshared_blocks(gone, &manifest);
                     Ok(())
                 }
                 Err(e) => {
                     // Give the space of a refused copy back.
+                    let _ = remove_file(&next);
                     self.sweep();
                     Err(e)
                 }
@@ -269,24 +280,55 @@ impl DurableStore {
     pub fn load_object(&self, id: ObjectId) -> KvResult<(KvMetadata, Vec<(BlockId, Vec<u8>)>)> {
         self.exclusive(|| {
             // Files without a manifest entry never crossed the durable boundary.
-            if !self.read_manifest()?.iter().any(|o| o.object_id == id) {
-                return Err(KvError::not_found("object is not in the durable store"));
+            match self.read_manifest()?.iter().find(|o| o.object_id == id) {
+                Some(entry) => self.load_files(entry),
+                None => Err(KvError::not_found("object is not in the durable store")),
             }
-            self.load_files(id)
         })
     }
 
-    fn load_files(&self, id: ObjectId) -> KvResult<(KvMetadata, Vec<(BlockId, Vec<u8>)>)> {
+    /// Finish what a commit left open after it wrote the metadata: that of a
+    /// listed copy gets its final name, that of any other copy is removed.
+    fn settle(&self, entry: &ManifestEntry) -> KvResult<()> {
+        let next = next_meta_path(&self.root, entry.object_id);
+        let settled = match read_file(&next) {
+            Ok(bytes) if KvMetadata::decode(&bytes).is_ok_and(|meta| entry.lists(&meta)) => {
+                let path = meta_path(&self.root, entry.object_id);
+                retry_while_in_use(&path, || std::fs::rename(&next, &path))
+            }
+            Ok(_) => remove_file(&next),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        settled.map_err(|e| KvError::io(format!("settle metadata file: {}", e)))
+    }
+
+    /// Block ids of a listed object, or `None` when its metadata does not tell.
+    fn block_ids_of(&self, entry: &ManifestEntry) -> Option<Vec<BlockId>> {
+        self.settle(entry).ok()?;
+        match read_file(&meta_path(&self.root, entry.object_id)) {
+            Ok(bytes) => KvMetadata::decode(&bytes).ok().map(|meta| meta.block_ids),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+            Err(_) => None,
+        }
+    }
+
+    fn load_files(&self, entry: &ManifestEntry) -> KvResult<(KvMetadata, Vec<(BlockId, Vec<u8>)>)> {
+        self.settle(entry)?;
         // A listed object with a file missing is damaged; any other error may
         // pass.
         let failed = |what: &str, e: std::io::Error| match e.kind() {
             std::io::ErrorKind::NotFound => KvError::corrupt(format!("the {} is missing", what)),
             _ => KvError::io(format!("read {}: {}", what, e)),
         };
-        let meta_bytes = read_file(&meta_path(&self.root, id)).map_err(|e| failed("metadata file", e))?;
+        let meta_bytes = read_file(&meta_path(&self.root, entry.object_id)).map_err(|e| failed("metadata file", e))?;
         let meta = KvMetadata::decode(&meta_bytes)?;
-        if meta.object_id != id {
-            return Err(KvError::corrupt("metadata object id mismatch"));
+        if !entry.lists(&meta) {
+            return Err(KvError::corrupt("the metadata is not that of the committed copy"));
+        }
+        // Copies stored by earlier versions have no anchor.
+        if meta.manifest_anchor != [0u8; 32] && meta.manifest_anchor != meta.recompute_manifest_anchor() {
+            return Err(KvError::integrity("object metadata does not match its anchor"));
         }
         let mut block_shas = Vec::with_capacity(meta.block_ids.len());
         let mut payloads = Vec::with_capacity(meta.block_ids.len());
@@ -309,7 +351,7 @@ impl DurableStore {
             let mut manifest = self.read_manifest()?;
             // The metadata file is the only record of which block files belong
             // to the object, so it is read before it is deleted.
-            let own = block_ids_of(&self.root, id).unwrap_or_default();
+            let own = manifest.iter().find(|o| o.object_id == id).and_then(|o| self.block_ids_of(o)).unwrap_or_default();
             let listed = manifest.len();
             manifest.retain(|o| o.object_id != id);
             if manifest.len() != listed {
@@ -317,6 +359,7 @@ impl DurableStore {
             }
             self.remove_unshared_blocks(own, &manifest);
             let _ = remove_file(&meta_path(&self.root, id));
+            let _ = remove_file(&next_meta_path(&self.root, id));
             Ok(())
         })
     }
@@ -328,7 +371,7 @@ impl DurableStore {
         }
         let mut shared = std::collections::HashSet::new();
         for entry in manifest {
-            match block_ids_of(&self.root, entry.object_id) {
+            match self.block_ids_of(entry) {
                 Some(ids) => shared.extend(ids),
                 // Unknown whether it uses one of them: keep all.
                 None => return,
@@ -365,7 +408,7 @@ impl DurableStore {
         self.exclusive(|| {
             let mut out = Recovery { objects: Vec::new(), rejected: Vec::new() };
             for entry in self.read_manifest()? {
-                match self.load_files(entry.object_id) {
+                match self.load_files(&entry) {
                     Ok(pair) => out.objects.push(pair),
                     Err(e) => out.rejected.push((entry.object_id, e)),
                 }
@@ -387,13 +430,14 @@ impl DurableStore {
         };
         let mut blocks = std::collections::HashSet::new();
         for entry in &manifest {
-            match block_ids_of(&self.root, entry.object_id) {
+            match self.block_ids_of(entry) {
                 Some(ids) => blocks.extend(ids.into_iter().map(|b| block_path(&self.root, b))),
                 None => return,
             }
         }
         let metas: std::collections::HashSet<PathBuf> = manifest.iter().map(|e| meta_path(&self.root, e.object_id)).collect();
-        for (dir, used, extension) in [(META_DIR, &metas, "meta"), (BLOCK_DIR, &blocks, "blk")] {
+        // The listed objects are settled: what is left in "next" is uncommitted.
+        for (dir, used, extension) in [(META_DIR, &metas, "meta"), (META_DIR, &metas, "next"), (BLOCK_DIR, &blocks, "blk")] {
             let Ok(entries) = std::fs::read_dir(self.root.join(dir)) else {
                 continue;
             };
@@ -413,6 +457,13 @@ pub struct ManifestEntry {
     pub generation: u64,
     pub content_digest: [u8; 32],
     pub block_count: u32,
+}
+
+impl ManifestEntry {
+    /// Whether this is the entry of the copy that `meta` describes.
+    fn lists(&self, meta: &KvMetadata) -> bool {
+        self.object_id == meta.object_id && self.generation == meta.generation.get() && self.content_digest == meta.content_digest
+    }
 }
 
 const MANIFEST_VERSION: u32 = 1;
@@ -653,6 +704,32 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.join(BLOCK_DIR)).unwrap().count(), 1, "blocks of the replaced copy remain");
         assert_eq!(put(&first, &first_blocks).unwrap_err().kind(), crate::error::ErrorKind::StaleGeneration);
         assert_eq!(store.load_object(first.object_id).unwrap().0.generation, second.generation);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_manifest_decides_about_an_interrupted_commit() {
+        let dir = std::env::temp_dir().join(format!("kvfabric-dur10-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DurableStore::new(&dir).unwrap();
+        let (first, first_blocks) = make_meta(&mut deterministic_rng(28), "ns", 1);
+        let (mut second, second_blocks) = make_meta(&mut deterministic_rng(29), "ns", 1);
+        second.object_id = first.object_id;
+        second.generation = first.generation.next();
+        store.store_object(&first, &[(&first_blocks[0].0, first_blocks[0].1.as_slice())]).unwrap();
+        let (path, next) = (meta_path(&dir, first.object_id), next_meta_path(&dir, first.object_id));
+        let old = std::fs::read(&path).unwrap();
+        // Interrupted before the manifest: the stored copy is the committed one.
+        atomic_write(&block_path(&dir, second_blocks[0].0), &second_blocks[0].1).unwrap();
+        atomic_write(&next, &second.encode()).unwrap();
+        assert_eq!(store.recover().unwrap()[0].0.generation, first.generation);
+        assert!(!next.exists() && !block_path(&dir, second_blocks[0].0).exists());
+        // Interrupted right after it: the new copy is.
+        store.store_object(&second, &[(&second_blocks[0].0, second_blocks[0].1.as_slice())]).unwrap();
+        std::fs::rename(&path, &next).unwrap();
+        std::fs::write(&path, &old).unwrap();
+        assert_eq!(store.recover().unwrap()[0].0.generation, second.generation);
+        assert!(!next.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
