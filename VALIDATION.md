@@ -13,10 +13,11 @@ This report records only what was actually built, executed and observed in the f
 
 ## Tests
 
-+ **Total tests:** 106 (94 unit + 10 integration + 1 multi-process TCP + 1 CUDA FFI crate test).
-+ **Passing:** 106. **Failed:** 0. **Ignored:** 0.
-+ **Unit tests (94):** cover the hash (SHA-256 FIPS-180 vectors, CRC-32C Castagnoli, canonical framing), identity, bytes/bounded codec, compatibility key, lifecycle & residency state machines, prefix trie (exact, longest, branching, namespace/compat isolation, idempotent commit, concurrent reads), block math, planner (economy), admission, reclaim, leases (expiry, stale boot, write conflict), integrity (size/corruption/anchors), telemetry, storage (host, atomic filesystem, path-safety, capacity, corruption), persistence (store/load/recover, corruption detected, manifest truncation, remove), accelerator (CPU store), protocol (frame round-trip, CRC corruption, bad magic, payload round-trips), coordinator (epoch advance on restart, boot rejection), node (create/commit/lookup, persist/restore cycles), migration (ownership transfer), api (end-to-end lifecycle).
++ **Total tests:** 176 (128 unit + 10 integration + 36 hardening + 1 multi-process TCP + 1 CUDA FFI crate test).
++ **Passing:** 176. **Failed:** 0. **Ignored:** 0.
++ **Unit tests (128):** cover the hash (SHA-256 FIPS-180 vectors, CRC-32C Castagnoli, canonical framing), identity, bytes/bounded codec, compatibility key, lifecycle & residency state machines, prefix trie (exact, longest, branching, namespace/compat isolation, idempotent commit, concurrent reads), block math, planner (economy), admission, reclaim, leases (expiry, stale boot, write conflict), integrity (size/corruption/anchors), telemetry, storage (host, atomic filesystem, path-safety, capacity, corruption), persistence (store/load/recover, corruption detected, manifest truncation, remove), accelerator (CPU store), protocol (frame round-trip, CRC corruption, bad magic, payload round-trips), coordinator (epoch advance on restart, boot rejection), node (create/commit/lookup, persist/restore cycles), migration (ownership transfer), api (end-to-end lifecycle).
 + **Integration tests (10):** prefix reuse correctness, compatibility & namespace scoping, branching isolation, bounded capacity, persistence recovery round-trip, corruption detection + non-readmission, concurrent lookups, migration ownership, lifecycle+integrity round-trip, coordinator boot rejection.
++ **Hardening tests (36):** token-bound lookups, block accounting, repeated promotion, durable-copy verification and repair, import guards, quotas, storage capacity, sweep of interrupted commits, damaged objects, coordinator epochs, lost snapshot writes, re-registration, leases during migration and reclaim, migration of durable objects, short wire fields, idle peers, node operations, and the command line with several processes.
 + **Multi-process test (1):** spawns a real `kvfabric coordinator` and a real `kvfabric node` as separate OS processes, then queries the coordinator over framed TCP from a client and asserts the authority epoch and node registration.
 + **Restart / stability:** the full suite was executed 3 times independently (debug, release, debug) and the seven examples were run with a clean data directory; every run passed with no dependency on stale state (test dirs are per-process temp paths and removed; example dirs are removed).
 
@@ -71,10 +72,10 @@ Host and accelerator tiers report exact used/capacity. The capacity-pressure exa
 
 + HIP, Level Zero, Metal and Vulkan backends are architecturally supported (same `DeviceStore` trait) but not implemented for 1.0.0.
 + ASan/MSan/TSan not run (stable toolchain only).
-+ Durable objects recover metadata and blocks; the caller re-associates the token sequence for prefix reuse (metadata does not store the token list).
++ Durable objects recover metadata and blocks; the caller re-associates the token sequence for prefix reuse (metadata stores a digest of the token list, not the list).
 + Framed TCP is the transport; QUIC is a future option. RPC timeouts are bounded but not yet a full distributed retry/backoff protocol.
 + The CUDA backend validates allocation/transfer/free; device H2D/D2H bandwidth is not yet a benchmark axis.
 
 ## Release criteria status
 
-The repository builds (zero warnings), all 106 tests pass, 7 examples run, the benchmark suite runs, the multi-process control plane works, persistence works, corruption is detected, crash recovery works, capacity is bounded, authority rules are enforced, stale generations and stale replicas are rejected, prefix compatibility is enforced, lifecycle transitions are validated, cleanup returns resources, and documentation matches the implemented behavior. No known critical correctness defect remains.
+The repository builds (zero warnings), all 176 tests pass, 7 examples run, the benchmark suite runs, the multi-process control plane works, persistence works, corruption is detected, crash recovery works, capacity is bounded, authority rules are enforced, stale generations and stale replicas are rejected, prefix compatibility is enforced, lifecycle transitions are validated, cleanup returns resources, and documentation matches the implemented behavior. No known critical correctness defect remains.

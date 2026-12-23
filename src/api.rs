@@ -6,16 +6,16 @@
 //! the examples and the integration tests use; the CLI drives the same
 //! machinery in separate coordinator/node processes.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::compat::CompatibilitySpec;
 use crate::config::Config;
 use crate::coordinator::Coordinator;
-use crate::error::{KvError, KvResult};
+use crate::error::{ErrorKind, KvError, KvResult};
 use crate::id::{Generation, NodeId, ObjectId, Token};
 use crate::metadata::KvMetadata;
 use crate::node::NodeRuntime;
+use crate::telemetry::TelemetrySnapshot;
 use crate::time::{Clock, SystemClock};
 
 /// How the runtime was configured.
@@ -65,10 +65,44 @@ impl KvFabric {
             let dir = std::path::PathBuf::from(&opts.data_dir).join(format!("node-{}", i));
             let node = Arc::new(NodeRuntime::new(Arc::new(cfg.clone()), id, boot, dir)?);
             let addr = format!("127.0.0.1:{}", 7000 + i as u16).parse().unwrap();
-            let _ = coord.register(id, boot, addr, vec![format!("node{}", i)]);
+            coord.register(id, boot, addr, vec![format!("node{}", i)])?;
             nodes.push(node);
         }
+        // Recovered objects get their owner back. When several nodes hold the
+        // same object, the newest generation decides.
+        let mut recovered: Vec<(KvMetadata, usize)> = Vec::new();
+        for (i, node) in nodes.iter().enumerate() {
+            recovered.extend(node.object_ids().into_iter().filter_map(|id| Some((node.object_metadata(id)?, i))));
+        }
+        recovered.sort_by_key(|(m, i)| (std::cmp::Reverse(m.generation), *i, m.object_id));
+        for (meta, i) in &recovered {
+            match coord.register_object(meta, nodes[*i].id(), nodes[*i].boot_id) {
+                Err(e) if e.kind() != ErrorKind::StaleGeneration => return Err(e),
+                _ => {}
+            }
+        }
         Ok(KvFabric { coord, nodes, opts })
+    }
+
+    /// The node to work on for an object: its owner, else any node that has it.
+    fn holder(&self, object_id: ObjectId) -> &NodeRuntime {
+        let owner = self.coord.owner_of(object_id).map(|(n, _, _)| n);
+        self.nodes.iter().find(|n| Some(n.id()) == owner)
+            .or_else(|| self.nodes.iter().find(|n| n.object_metadata(object_id).is_some()))
+            .or_else(|| self.nodes.iter().find(|n| n.rejected_at_start().iter().any(|(id, _)| *id == object_id)))
+            .unwrap_or(&self.nodes[0])
+    }
+
+    /// Metadata of an object at the node that holds it.
+    pub fn object_metadata(&self, object_id: ObjectId) -> Option<KvMetadata> {
+        self.holder(object_id).object_metadata(object_id)
+    }
+
+    fn require_not_leased(&self, object_id: ObjectId) -> KvResult<()> {
+        if self.coord.is_leased(object_id) {
+            return Err(KvError::busy("object is actively leased"));
+        }
+        Ok(())
     }
 
     pub fn coordinator(&self) -> &Coordinator { &self.coord }
@@ -94,9 +128,16 @@ impl KvFabric {
 
     /// Commit a constructed object and register it with the coordinator.
     pub fn commit(&self, namespace: &str, compat: &[u8; 32], tokens: &[Token], object_id: ObjectId) -> KvResult<KvMetadata> {
-        self.primary().commit_object(namespace, compat, tokens, object_id)?;
-        let meta = self.primary().object_metadata(object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
-        let _ = self.coord.register_object(&meta, self.primary().id(), self.primary().boot_id)?;
+        let node = self.primary();
+        node.commit_object(namespace, compat, tokens, object_id)?;
+        let meta = node.object_metadata(object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
+        let registered = self.coord.register_object(&meta, node.id(), node.boot_id)
+            .and_then(|()| self.coord.index_prefix(tokens, object_id));
+        if let Err(e) = registered {
+            // Without an owner on record the object may not be served.
+            node.undo_commit(object_id)?;
+            return Err(e);
+        }
         Ok(meta)
     }
 
@@ -105,68 +146,95 @@ impl KvFabric {
     pub fn lookup(&self, namespace: &str, compat: &[u8; 32], tokens: &[Token]) -> KvResult<LookupOutcome> {
         let mut best: Option<crate::prefix::PrefixMatch> = None;
         for node in &self.nodes {
-            if let Some(m) = node.lookup(namespace, compat, tokens) {
+            // A replica of an older generation than the canonical one is stale.
+            let found = node.lookup_where(namespace, compat, tokens, |c| {
+                self.coord.generation_of(c.object_id).is_none_or(|canonical| c.generation >= canonical)
+            });
+            if let Some(m) = found {
                 if best.as_ref().map(|b| m.token_len > b.token_len).unwrap_or(true) {
                     best = Some(m);
                 }
             }
         }
-        match best {
-            Some(m) => {
-                self.primary().telemetry().record_hit();
-                self.primary().telemetry().record_tokens_reused(m.token_len as u64);
-                let objects = m.candidates.iter().map(|c| c.object_id).collect();
-                Ok(LookupOutcome { prefix_id: Some(m.prefix_id), token_len: m.token_len, objects })
-            }
-            None => {
-                self.primary().telemetry().record_miss();
-                Ok(LookupOutcome { prefix_id: None, token_len: 0, objects: Vec::new() })
-            }
-        }
+        self.primary().record_lookup(best.as_ref().map(|m| m.token_len), tokens.len());
+        Ok(match best {
+            Some(m) => LookupOutcome {
+                prefix_id: Some(m.prefix_id),
+                token_len: m.token_len,
+                objects: m.candidates.iter().map(|c| c.object_id).collect(),
+            },
+            None => LookupOutcome { prefix_id: None, token_len: 0, objects: Vec::new() },
+        })
     }
 
     pub fn index_prefix(&self, namespace: &str, compat: &[u8; 32], tokens: &[Token], object_id: ObjectId) -> KvResult<()> {
         for node in &self.nodes {
             node.index_prefix(namespace, compat, tokens, object_id)?;
         }
-        Ok(())
+        match self.coord.index_prefix(tokens, object_id) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
-    /// Re-associate a token sequence onto every durable object that matches the
-    /// compatibility key, so a recovered object re-enters prefix service.
+    /// Bring recovered objects back into prefix service: every object that was
+    /// committed for `tokens` or for a prefix of it is indexed again. Objects
+    /// of other token sequences are left alone.
     pub fn reassociate(&self, namespace: &str, compat: &[u8; 32], tokens: &[Token]) -> KvResult<()> {
         for node in &self.nodes {
             for id in node.object_ids() {
                 let m = match node.object_metadata(id) { Some(m) => m, None => continue };
-                if &m.compat_key == compat {
-                    let _ = node.index_prefix(namespace, compat, tokens, id);
+                if m.namespace != namespace || &m.compat_key != compat {
+                    continue;
+                }
+                let Some(own) = tokens.get(..m.token_count as usize) else { continue };
+                if m.matches_tokens(own) == Some(true) {
+                    self.index_prefix(namespace, compat, own, id)?;
                 }
             }
         }
         Ok(())
     }
 
-    pub fn promote(&self, object_id: ObjectId) -> KvResult<()> { self.primary().promote_to_accelerator(object_id) }
-    pub fn demote(&self, object_id: ObjectId) -> KvResult<()> { self.primary().demote_to_host(object_id) }
-    pub fn persist(&self, object_id: ObjectId) -> KvResult<()> { self.primary().persist(object_id) }
-    pub fn restore(&self, object_id: ObjectId) -> KvResult<()> { self.primary().restore(object_id) }
-    pub fn reclaim(&self, object_id: ObjectId) -> KvResult<()> { self.primary().reclaim(object_id) }
-    pub fn retire(&self, object_id: ObjectId) -> KvResult<()> { self.primary().retire(object_id) }
-    pub fn verify(&self, object_id: ObjectId) -> KvResult<()> { self.primary().verify(object_id) }
+    pub fn promote(&self, object_id: ObjectId) -> KvResult<()> { self.holder(object_id).promote_to_accelerator(object_id) }
+    pub fn demote(&self, object_id: ObjectId) -> KvResult<()> { self.holder(object_id).demote_to_host(object_id) }
+    pub fn persist(&self, object_id: ObjectId) -> KvResult<()> { self.holder(object_id).persist(object_id) }
+    pub fn restore(&self, object_id: ObjectId) -> KvResult<()> { self.holder(object_id).restore(object_id) }
+    pub fn verify(&self, object_id: ObjectId) -> KvResult<()> { self.holder(object_id).verify(object_id) }
+
+    pub fn reclaim(&self, object_id: ObjectId) -> KvResult<()> {
+        self.require_not_leased(object_id)?;
+        self.holder(object_id).reclaim(object_id)
+    }
+
+    /// Retire an object everywhere: its replicas, its owner's copy and the
+    /// ownership record.
+    pub fn retire(&self, object_id: ObjectId) -> KvResult<()> {
+        self.require_not_leased(object_id)?;
+        let owner = self.holder(object_id);
+        for node in self.nodes.iter().filter(|n| n.id() != owner.id() && n.object_metadata(object_id).is_some()) {
+            node.retire(object_id)?;
+        }
+        owner.retire(object_id)?;
+        match self.coord.retire_object(object_id, owner.id(), owner.boot_id) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
 
     /// Micro-replica: copy a persisted object to a secondary node.
     pub fn replicate_to(&self, object_id: ObjectId, to_node: usize) -> KvResult<()> {
         if to_node >= self.nodes.len() {
             return Err(KvError::invalid_arg("target node out of range"));
         }
-        let payloads = self.primary().export_blocks(object_id)?;
-        let mut blocks = HashMap::new();
-        for (idx, p) in &payloads {
-            blocks.insert(*idx, p.clone());
+        let source = self.holder(object_id);
+        if source.id() == self.nodes[to_node].id() {
+            return Err(KvError::invalid_arg("the target node is the one that holds the object"));
         }
-        let meta = self.primary().object_metadata(object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
-        self.nodes[to_node].import_object(&meta, blocks)?;
-        let _ = self.primary().telemetry().record_replica_fetch();
+        let meta = source.object_metadata(object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
+        self.nodes[to_node].import_object(&meta, source.export_blocks(object_id)?)?;
+        self.primary().telemetry().record_replica_fetch();
+        self.primary().telemetry().record_bytes_transferred(meta.byte_size);
         Ok(())
     }
 
@@ -177,32 +245,38 @@ impl KvFabric {
         }
         let caller = self.nodes[from].id();
         let caller_boot = self.nodes[from].boot_id;
-        let res = crate::migration::migrate(&self.coord, caller, caller_boot, &self.nodes[from], &self.nodes[to], object_id)
-            .map_err(|e| KvError::new(crate::error::ErrorKind::Conflict, format!("migration {}: {}", e.stage, e.error)))?;
+        crate::migration::migrate(&self.coord, caller, caller_boot, &self.nodes[from], &self.nodes[to], object_id)
+            .map_err(|e| KvError::new(ErrorKind::Conflict, format!("migration {}: {}", e.stage, e.error)))?;
         self.primary().telemetry().record_migration();
-        let _ = res;
+        if let Some(meta) = self.nodes[to].object_metadata(object_id) {
+            self.primary().telemetry().record_bytes_transferred(meta.byte_size);
+        }
         Ok(())
     }
 
+    /// Statistics over all nodes. A replicated object counts once.
     pub fn stats(&self) -> RuntimeStats {
-        let t = self.primary().snapshot();
+        let snapshots: Vec<_> = self.nodes.iter().map(|n| n.snapshot()).collect();
+        let sum = |of: fn(&TelemetrySnapshot) -> u64| snapshots.iter().map(of).sum::<u64>();
+        let used = |of: fn(&NodeRuntime) -> u64| self.nodes.iter().map(|n| of(n)).sum::<u64>();
+        let objects: std::collections::HashSet<ObjectId> = self.nodes.iter().flat_map(|n| n.object_ids()).collect();
         RuntimeStats {
-            object_count: self.primary().object_count(),
+            object_count: objects.len(),
             coordinator_epoch: self.coord.epoch(),
-            host_used: self.primary().host_used(),
-            device_used: self.primary().device_used(),
-            storage_used: self.primary().storage_used(),
-            hits: t.hits,
-            misses: t.misses,
-            exact_hits: t.exact_hits,
-            promotions: t.promotions,
-            demotions: t.demotions,
-            storage_restores: t.storage_restores,
-            migrations: t.migrations,
-            recomputations: t.recomputations,
-            integrity_failures: t.integrity_failures,
-            objects_admitted: t.objects_admitted,
-            bytes_transferred: t.bytes_transferred,
+            host_used: used(NodeRuntime::host_used),
+            device_used: used(NodeRuntime::device_used),
+            storage_used: used(NodeRuntime::storage_used),
+            hits: sum(|t| t.hits),
+            misses: sum(|t| t.misses),
+            exact_hits: sum(|t| t.exact_hits),
+            promotions: sum(|t| t.promotions),
+            demotions: sum(|t| t.demotions),
+            storage_restores: sum(|t| t.storage_restores),
+            migrations: sum(|t| t.migrations),
+            recomputations: sum(|t| t.recomputations),
+            integrity_failures: sum(|t| t.integrity_failures),
+            objects_admitted: sum(|t| t.objects_admitted),
+            bytes_transferred: sum(|t| t.bytes_transferred),
         }
     }
 }

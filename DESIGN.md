@@ -10,7 +10,7 @@ Reuse correctness is the highest priority. The compatibility key is a canonical 
 
 ## Reusable prefix structure (`prefix`)
 
-A per-(namespace, compatibility) hashed trie maps token sequences to committed objects. Nodes are immutable once committed; a new branch only adds children. Lookup walks the trie token-by-token, tracking the deepest node with a committed object (longest reusable prefix) and the node that consumes the whole query (exact match). Because commits append and never modify existing nodes, branching conversations and shared system prompts reuse state without cross-branch mutation. Reads take a shared lock; commits take an exclusive lock.
+A per-(namespace, compatibility) hashed trie maps token sequences to committed objects. Nodes are immutable once committed; a new branch only adds children. Lookup walks the trie token-by-token, tracking the deepest node with a committed object (longest reusable prefix) and the node that consumes the whole query (exact match). A lookup skips objects that cannot be served: retired or quarantined ones, ones without a resident or durable copy, and replicas older than the canonical generation. Because commits append and never modify existing nodes, branching conversations and shared system prompts reuse state without cross-branch mutation. Reads take a shared lock; commits take an exclusive lock.
 
 ## Blocks (`block`)
 
@@ -26,7 +26,7 @@ Admission considers capacity, expected reuse, reconstruction cost, priority, nam
 
 ## Durability (`persistence`, `integrity`)
 
-Persistence is staged as: write blocks atomically (temp + fsync + rename), write metadata atomically, then write the manifest atomically. The manifest is the authoritative index; durability is only claimed after the manifest commit. Every block and object carries a CRC-32C and a SHA-256 content digest; corruption is detected and quarantined.
+Persistence is staged as: write blocks atomically (temp + fsync + rename), write metadata atomically, then write the manifest atomically. The manifest is the authoritative index; durability is only claimed after the manifest commit. Every block and object carries a CRC-32C and a SHA-256 content digest; corruption is detected and quarantined. A damaged durable copy next to an intact resident one is only marked as not durable, and can be stored again.
 
 ## Determinism
 
@@ -39,7 +39,7 @@ Policy decisions use sorted block order, deterministic tie-breaking and explicit
 + No replica served at a stale generation.
 + No false compatibility hit.
 + No namespace exceeds its quota.
-+ No reclaim while actively leased.
++ No reclaim, retirement or migration while actively leased.
 + No committed object refers to missing blocks.
 + No corrupted object is served.
 + No durable success is reported before the durability boundary is crossed.

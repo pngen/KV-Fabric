@@ -162,10 +162,9 @@ fn corruption_is_detected_and_not_readmitted() {
     std::fs::write(&p, data).unwrap();
     // A fresh runtime must NOT re-admit the corrupt object as reusable.
     let f2 = KvFabric::new(o).unwrap();
-    // The corrupt object may or may not be in the registry metadata, but a
-    // load/verify must fail and it must never be served.
-    let st = f2.stats();
-    let _ = st;
+    assert_eq!(f2.stats().object_count, 0);
+    f2.reassociate("default", &sp.key(), &tokens).unwrap();
+    assert_eq!(f2.lookup("default", &sp.key(), &tokens).unwrap().token_len, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -234,7 +233,8 @@ fn cohort_lifecycle_and_integrity_round_trip() {
     f.verify(id).unwrap();
     f.retire(id).unwrap();
     let stats = f.stats();
-    let _ = stats;
+    assert_eq!((stats.object_count, stats.host_used, stats.device_used), (0, 0, 0));
+    assert_eq!(f.lookup("default", &sp.key(), &tokens).unwrap().token_len, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

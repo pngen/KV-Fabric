@@ -27,6 +27,7 @@ pub mod telemetry;
 pub mod storage;
 pub mod accelerator;
 pub mod protocol;
+pub mod server;
 pub mod config;
 pub mod persistence;
 pub mod coordinator;

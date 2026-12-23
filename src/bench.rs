@@ -10,10 +10,23 @@ use crate::api::{KvFabric, KvFabricOptions};
 use crate::compat::CompatibilitySpec;
 use crate::error::KvResult;
 
-pub fn bench_run(data_dir: &str) -> KvResult<()> {
-    let _ = std::fs::create_dir_all(data_dir);
+/// Run the suite in a folder of its own below `parent_dir`. Only that folder is
+/// removed again: `parent_dir` may hold a store.
+pub fn bench_run(parent_dir: &str) -> KvResult<()> {
+    let existed = std::path::Path::new(parent_dir).exists();
+    let scratch = std::path::Path::new(parent_dir).join(format!("benchmark-{}", std::process::id()));
+    let result = bench_in(&scratch);
+    let _ = std::fs::remove_dir_all(&scratch);
+    if !existed {
+        // Only succeeds while the folder is empty.
+        let _ = std::fs::remove_dir(parent_dir);
+    }
+    result
+}
+
+fn bench_in(scratch: &std::path::Path) -> KvResult<()> {
     let mut opts = KvFabricOptions::default();
-    opts.data_dir = data_dir.to_string();
+    opts.data_dir = scratch.to_string_lossy().into_owned();
     let f = KvFabric::new(opts)?;
     let spec = CompatibilitySpec { model_identity: "bench".into(), model_revision: "1".into(), ..Default::default() };
     let mut out = Vec::new();
@@ -77,7 +90,6 @@ pub fn bench_run(data_dir: &str) -> KvResult<()> {
     out.push(format!("stats: objects={} hits={} misses={} promotions={} demotions={}",
         stats.object_count, stats.hits, stats.misses, stats.promotions, stats.demotions));
     println!("{}", out.join("\n"));
-    let _ = std::fs::remove_dir_all(data_dir);
     Ok(())
 }
 

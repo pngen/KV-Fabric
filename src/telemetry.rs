@@ -163,6 +163,39 @@ impl TelemetrySnapshot {
     }
 }
 
+/// One line of `name=value` pairs, the answer to a `Stats` request.
+impl std::fmt::Display for TelemetrySnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let fields = [
+            ("hits", self.hits),
+            ("exact_hits", self.exact_hits),
+            ("longest_prefix_hits", self.longest_prefix_hits),
+            ("misses", self.misses),
+            ("tokens_reused", self.tokens_reused),
+            ("bytes_reused", self.bytes_reused),
+            ("estimated_compute_avoided", self.estimated_compute_avoided),
+            ("objects_admitted", self.objects_admitted),
+            ("objects_rejected", self.objects_rejected),
+            ("promotions", self.promotions),
+            ("demotions", self.demotions),
+            ("storage_restores", self.storage_restores),
+            ("recomputations", self.recomputations),
+            ("migrations", self.migrations),
+            ("replica_fetches", self.replica_fetches),
+            ("bytes_transferred", self.bytes_transferred),
+            ("integrity_failures", self.integrity_failures),
+            ("stale_authority_rejections", self.stale_authority_rejections),
+            ("lease_conflicts", self.lease_conflicts),
+            ("reclaim_events", self.reclaim_events),
+            ("quota_violations", self.quota_violations),
+        ];
+        for (i, (name, value)) in fields.iter().enumerate() {
+            write!(f, "{}{}={}", if i == 0 { "" } else { " " }, name, value)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

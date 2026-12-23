@@ -7,6 +7,8 @@
 //! generation.
 
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
 
 use crate::bytes::{Buffer, Cursor};
 use crate::error::{KvError, KvResult};
@@ -104,8 +106,14 @@ pub fn read_frame<R: Read>(r: &mut R) -> KvResult<Frame> {
     if payload_len > MAX_FRAME_PAYLOAD {
         return Err(KvError::protocol("payload exceeds frame bound"));
     }
-    let mut payload = vec![0u8; payload_len];
-    r.read_exact(&mut payload).map_err(|e| KvError::network(format!("read payload: {}", e)))?;
+    // The announced length is not trusted with an allocation: the buffer grows
+    // with the bytes that arrive.
+    let mut payload = Vec::new();
+    let got = r.by_ref().take(payload_len as u64).read_to_end(&mut payload)
+        .map_err(|e| KvError::network(format!("read payload: {}", e)))?;
+    if got != payload_len {
+        return Err(KvError::network("read payload: connection closed inside a frame"));
+    }
     let mut crc_buf = [0u8; 4];
     r.read_exact(&mut crc_buf).map_err(|e| KvError::network(format!("read crc: {}", e)))?;
     let expected = u32::from_be_bytes(crc_buf);
@@ -125,6 +133,46 @@ pub fn write_frame<W: Write>(w: &mut W, request_id: u64, op: Op, payload: &[u8])
     w.write_all(&raw).map_err(|e| KvError::network(format!("write frame: {}", e)))?;
     w.flush().map_err(|e| KvError::network(format!("flush: {}", e)))?;
     Ok(())
+}
+
+/// Encode an error for an `ErrCode` frame.
+pub fn encode_error(e: &KvError) -> Vec<u8> {
+    let (code, message) = e.to_wire();
+    let mut b = Buffer::new();
+    b.u32(code);
+    b.len_str(&message);
+    b.into_vec()
+}
+
+/// Decode the payload of an `ErrCode` frame.
+pub fn decode_error(payload: &[u8]) -> KvError {
+    let mut c = Cursor::new(payload);
+    match c.u32().and_then(|code| Ok((code, c.len_str(MAX_FRAME_PAYLOAD)?))) {
+        Ok((code, message)) => KvError::from_wire(code, message),
+        Err(_) => KvError::protocol("malformed error reply"),
+    }
+}
+
+/// Connect to a peer; reads and writes on the connection are bounded by
+/// `rpc_timeout`.
+pub fn connect(addr: &SocketAddr, connect_timeout: Duration, rpc_timeout: Duration) -> KvResult<TcpStream> {
+    let stream = TcpStream::connect_timeout(addr, connect_timeout).map_err(|e| KvError::network(format!("connect to {}: {}", addr, e)))?;
+    let _ = stream.set_nodelay(true);
+    stream.set_read_timeout(Some(rpc_timeout)).map_err(|e| KvError::network(format!("read timeout: {}", e)))?;
+    stream.set_write_timeout(Some(rpc_timeout)).map_err(|e| KvError::network(format!("write timeout: {}", e)))?;
+    Ok(stream)
+}
+
+/// Send one request and wait for its reply. An error reply becomes an error.
+pub fn call<S: Read + Write>(stream: &mut S, request_id: u64, op: Op, payload: &[u8]) -> KvResult<Vec<u8>> {
+    write_frame(stream, request_id, op, payload)?;
+    let frame = read_frame(stream)?;
+    match frame.op {
+        // A server that refuses the connection itself has no request id yet.
+        Op::ErrCode if frame.request_id == request_id || frame.request_id == 0 => Err(decode_error(&frame.payload)),
+        Op::Reply if frame.request_id == request_id => Ok(frame.payload),
+        _ => Err(KvError::protocol("reply does not belong to the request")),
+    }
 }
 
 // --- payload codecs --------------------------------------------------------
@@ -187,8 +235,7 @@ pub fn encode_lookup(m: &LookupMsg) -> Vec<u8> {
 pub fn decode_lookup(p: &[u8]) -> KvResult<LookupMsg> {
     let mut c = Cursor::new(p);
     let namespace = c.len_str(crate::bytes::MAX_NAMESPACE_LEN)?;
-    let mut compat_key = [0u8; 32];
-    compat_key.copy_from_slice(c.len_bytes(32)?.as_slice());
+    let compat_key = c.len_array::<32>()?;
     let n = c.u32()? as usize;
     if n > crate::bytes::MAX_TOKENS {
         return Err(KvError::protocol("token count exceeds bound"));
@@ -200,6 +247,9 @@ pub fn decode_lookup(p: &[u8]) -> KvResult<LookupMsg> {
     c.finish()?;
     Ok(LookupMsg { namespace, compat_key, tokens })
 }
+
+/// Most object ids in one lookup result.
+pub const MAX_LOOKUP_OBJECTS: usize = 1024;
 
 /// Result of a lookup carried in a Reply payload.
 #[derive(Debug, Clone, PartialEq)]
@@ -216,8 +266,10 @@ pub fn encode_lookup_result(r: &LookupResult) -> Vec<u8> {
         b.u64(p);
     }
     b.u32(r.token_len as u32);
-    b.u32(r.object_ids.len() as u32);
-    for o in &r.object_ids {
+    // The reader refuses a longer list, so only that many are sent.
+    let n = r.object_ids.len().min(MAX_LOOKUP_OBJECTS);
+    b.u32(n as u32);
+    for o in &r.object_ids[..n] {
         b.u128(o.to_u128());
     }
     b.into_vec()
@@ -229,7 +281,7 @@ pub fn decode_lookup_result(p: &[u8]) -> KvResult<LookupResult> {
     let prefix_id = if has { Some(c.u64()?) } else { None };
     let token_len = c.u32()? as usize;
     let n = c.u32()? as usize;
-    if n > 1024 {
+    if n > MAX_LOOKUP_OBJECTS {
         return Err(KvError::protocol("object count exceeds bound"));
     }
     let mut object_ids = Vec::with_capacity(n);
@@ -377,6 +429,9 @@ pub fn decode_fetch_blocks(p: &[u8]) -> KvResult<FetchBlocksMsg> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MigrateCommitMsg {
     pub object_id: ObjectId,
+    /// The current owner, which hands the object over.
+    pub caller: NodeId,
+    pub caller_boot: u128,
     pub new_owner: NodeId,
     pub new_owner_boot: u128,
     pub generation: u64,
@@ -386,6 +441,8 @@ pub struct MigrateCommitMsg {
 pub fn encode_migrate_commit(m: &MigrateCommitMsg) -> Vec<u8> {
     let mut b = Buffer::new();
     b.u128(m.object_id.to_u128());
+    b.u64(m.caller.to_u64());
+    b.u128(m.caller_boot);
     b.u64(m.new_owner.to_u64());
     b.u128(m.new_owner_boot);
     b.u64(m.generation);
@@ -395,12 +452,14 @@ pub fn encode_migrate_commit(m: &MigrateCommitMsg) -> Vec<u8> {
 pub fn decode_migrate_commit(p: &[u8]) -> KvResult<MigrateCommitMsg> {
     let mut c = Cursor::new(p);
     let object_id = ObjectId::from_u128(c.u128()?);
+    let caller = NodeId::from_u64(c.u64()?);
+    let caller_boot = c.u128()?;
     let new_owner = NodeId::from_u64(c.u64()?);
     let new_owner_boot = c.u128()?;
     let generation = c.u64()?;
     let authority_epoch = c.u64()?;
     c.finish()?;
-    Ok(MigrateCommitMsg { object_id, new_owner, new_owner_boot, generation, authority_epoch })
+    Ok(MigrateCommitMsg { object_id, caller, caller_boot, new_owner, new_owner_boot, generation, authority_epoch })
 }
 
 pub fn encode_lifecycle_state(state: LifecycleState) -> Vec<u8> {

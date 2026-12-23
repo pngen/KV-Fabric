@@ -79,6 +79,12 @@ impl<'a> Cursor<'a> {
         Ok(self.take(len)?.to_vec())
     }
 
+    /// Read a length-prefixed field of exactly `N` bytes. A shorter field is
+    /// refused like a longer one; it may come from a peer or a damaged file.
+    pub fn len_array<const N: usize>(&mut self) -> KvResult<[u8; N]> {
+        self.len_bytes(N)?.try_into().map_err(|_| KvError::protocol("field has the wrong length"))
+    }
+
     /// Read a length-prefixed string with a hard bound.
     pub fn len_str(&mut self, max: usize) -> KvResult<String> {
         let b = self.len_bytes(max)?;

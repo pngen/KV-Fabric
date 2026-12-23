@@ -31,19 +31,27 @@ type FnMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> CudaErrorT;
 unsafe impl Send for Cuda {}
 unsafe impl Sync for Cuda {}
 
-/// Optional dynamic library handle (Windows HMODULE).
+/// Dynamic library handle. No library can be loaded on platforms without a
+/// loader, so no value of this type exists there.
 #[derive(Debug)]
 enum LibHandle {
+    #[cfg(windows)]
     Windows(isize),
 }
 
 impl LibHandle {
+    #[cfg(windows)]
     fn symbol(&self, name: *const u8) -> *mut c_void {
         match self {
             LibHandle::Windows(h) => {
                 unsafe { GetProcAddress(*h, name) }
             }
         }
+    }
+
+    #[cfg(not(windows))]
+    fn symbol(&self, _name: *const u8) -> *mut c_void {
+        match *self {}
     }
 }
 

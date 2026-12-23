@@ -13,10 +13,10 @@ use std::sync::{Arc, RwLock};
 use crate::accelerator::DeviceStore;
 use crate::config::Config;
 use crate::error::{ErrorKind, KvError, KvResult};
-use crate::id::{BlockId, NodeId, ObjectId, Token};
+use crate::id::{BlockId, Generation, NodeId, ObjectId, Token};
 use crate::lifecycle::{IntegrityState, LifecycleState, PersistenceState, ResidencyState, Tier};
-use crate::metadata::KvMetadata;
-use crate::prefix::{PrefixMatch, PrefixStore};
+use crate::metadata::{token_digest, KvMetadata};
+use crate::prefix::{CommittedPrefix, PrefixMatch, PrefixStore};
 use crate::storage::TierStore;
 use crate::telemetry::{Telemetry, TelemetrySnapshot};
 use crate::time::{Clock, SystemClock};
@@ -30,7 +30,53 @@ pub struct LocalObject {
     pub ref_count: u64,
 }
 
-/// A node runtime.
+impl LocalObject {
+    /// Whether every block of the committed object is resident.
+    fn is_complete(&self) -> bool {
+        self.blocks.len() == self.meta.block_ids.len()
+    }
+
+    /// Whether the object may be served: it is committed, nothing is known to
+    /// be wrong with it, and its bytes exist here.
+    fn is_servable(&self) -> bool {
+        use LifecycleState::{Constructing, Invalid, Quarantined, Retired};
+        !matches!(self.meta.lifecycle, Constructing | Retired | Quarantined | Invalid)
+            && !matches!(self.meta.integrity, IntegrityState::Corrupt | IntegrityState::Quarantined)
+            && (self.is_complete() || self.meta.persistence == PersistenceState::Durable)
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        self.blocks.values().map(|b| b.len() as u64).sum()
+    }
+}
+
+/// What a namespace uses of its quota.
+#[derive(Default)]
+struct Usage {
+    objects: u64,
+    bytes: u64,
+    blocks: u64,
+}
+
+impl Usage {
+    /// An object is charged for its bytes while they exist, resident or durable.
+    fn of(o: &LocalObject) -> Usage {
+        let (bytes, blocks) = if o.blocks.is_empty() && o.meta.persistence == PersistenceState::Durable {
+            (o.meta.byte_size, o.meta.block_count as u64)
+        } else {
+            (o.resident_bytes(), o.blocks.len() as u64)
+        };
+        Usage { objects: 1, bytes, blocks }
+    }
+}
+
+/// Whether an error says that stored data is damaged, and not only that it
+/// could not be read this time.
+fn is_damage(e: &KvError) -> bool {
+    matches!(e.kind(), ErrorKind::Integrity | ErrorKind::Corrupt | ErrorKind::Protocol | ErrorKind::InvalidFormat)
+}
+
+/// A node runtime. Locks are taken in the order objects, then prefixes.
 pub struct NodeRuntime {
     config: Arc<Config>,
     clock: Arc<dyn Clock>,
@@ -42,6 +88,7 @@ pub struct NodeRuntime {
     objects: RwLock<HashMap<ObjectId, LocalObject>>,
     prefixes: PrefixStore,
     telemetry: Telemetry,
+    rejected: Vec<(ObjectId, KvError)>,
 }
 
 impl NodeRuntime {
@@ -53,9 +100,9 @@ impl NodeRuntime {
     ) -> KvResult<NodeRuntime> {
         let host = crate::storage::HostStore::new(Tier::Host, config.host_capacity_bytes);
         let device = crate::accelerator::default_device_store(config.accelerator_capacity_bytes, config.cuda_enabled);
-        let durable = crate::persistence::DurableStore::new(&durable_root)?;
+        let durable = crate::persistence::DurableStore::with_capacity(&durable_root, config.storage_capacity_bytes)?;
         let prefix_store = PrefixStore::new();
-        let node = NodeRuntime {
+        let mut node = NodeRuntime {
             config: config.clone(),
             clock: Arc::new(SystemClock),
             node_id,
@@ -66,27 +113,35 @@ impl NodeRuntime {
             objects: RwLock::new(HashMap::new()),
             prefixes: prefix_store,
             telemetry: Telemetry::new(),
+            rejected: Vec::new(),
         };
         // Recover durable objects into the local registry but do *not* grant
         // execution authority: they are re-verified and re-admitted lazily.
         if config.persistence_enabled {
-            let recovered = node.durable.recover()?;
-            let mut objects = node.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
-            for (meta, payloads) in recovered {
-                let mut blocks = HashMap::new();
-                for (bid, payload) in payloads {
-                    if let Some(idx) = meta.block_ids.iter().position(|b| *b == bid) {
-                        blocks.insert(idx as u32, payload);
-                    }
+            let recovered = node.durable.recover_all()?;
+            for (_, e) in &recovered.rejected {
+                if is_damage(e) {
+                    node.telemetry.record_integrity_failure();
                 }
-                let mut meta = meta;
+            }
+            node.rejected = recovered.rejected;
+            let mut objects = node.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
+            for (mut meta, payloads) in recovered.objects {
+                // The store returns the blocks in the order they are listed.
+                let mut blocks: HashMap<u32, Vec<u8>> = payloads.into_iter().enumerate().map(|(i, (_, p))| (i as u32, p)).collect();
                 meta.integrity = IntegrityState::Verified;
                 meta.persistence = PersistenceState::Durable;
+                meta.owner = node.node_id;
+                meta.owner_boot_id = node.boot_id;
+                meta.prefix_id = None;
                 // Recovered bytes are host resident only while the host tier
                 // can hold them. An object that does not fit stays durable and
                 // restorable instead of overcommitting the tier.
                 match node.admit_to_host(&objects, meta.object_id, &blocks) {
-                    Ok(()) => meta.residency = ResidencyState::HostResident,
+                    Ok(()) => {
+                        meta.lifecycle = LifecycleState::Resident;
+                        meta.residency = ResidencyState::HostResident;
+                    }
                     Err(e) if e.kind() == ErrorKind::Capacity => {
                         blocks.clear();
                         meta.lifecycle = LifecycleState::Reclaimable;
@@ -96,8 +151,15 @@ impl NodeRuntime {
                 }
                 objects.insert(meta.object_id, LocalObject { meta, blocks, ref_count: 0 });
             }
+            drop(objects);
         }
         Ok(node)
+    }
+
+    /// Durable objects that could not be recovered at the start, and why. They
+    /// are never served; `retire` removes them.
+    pub fn rejected_at_start(&self) -> &[(ObjectId, KvError)] {
+        &self.rejected
     }
 
     pub fn id(&self) -> NodeId { self.node_id }
@@ -166,6 +228,40 @@ impl NodeRuntime {
         }
     }
 
+    /// Refuse what would take a namespace over its quota: `add` next to every
+    /// object of the namespace except `replaced`.
+    fn check_quota(&self, objects: &HashMap<ObjectId, LocalObject>, namespace: &str, replaced: ObjectId, add: Usage) -> KvResult<()> {
+        let quota = self.config.quota_for(namespace);
+        if quota.max_objects == u64::MAX && quota.max_bytes == u64::MAX && quota.max_blocks == u64::MAX {
+            return Ok(());
+        }
+        let mut used = add;
+        for o in objects.values().filter(|o| o.meta.object_id != replaced && o.meta.namespace == namespace) {
+            let u = Usage::of(o);
+            used.objects += u.objects;
+            used.bytes = used.bytes.saturating_add(u.bytes);
+            used.blocks = used.blocks.saturating_add(u.blocks);
+        }
+        let exceeded = if used.objects > quota.max_objects {
+            "object count"
+        } else if used.bytes > quota.max_bytes {
+            "bytes"
+        } else if used.blocks > quota.max_blocks {
+            "block count"
+        } else {
+            return Ok(());
+        };
+        self.telemetry.record_quota_violation();
+        Err(KvError::quota(namespace, format!("{} exceeds the quota", exceeded)))
+    }
+
+    /// Take an object out of the prefix index.
+    fn unindex(&self, meta: &KvMetadata) {
+        if let Some(prefix_id) = meta.prefix_id {
+            self.prefixes.remove(&meta.namespace, &meta.compat_key, prefix_id, meta.object_id);
+        }
+    }
+
     pub fn object_metadata(&self, id: ObjectId) -> Option<KvMetadata> {
         self.objects.read().ok().and_then(|m| m.get(&id).map(|o| o.meta.clone()))
     }
@@ -188,32 +284,45 @@ impl NodeRuntime {
             return Err(KvError::already_exists("object already exists"));
         }
         let object_id = m.object_id;
+        self.check_quota(&objects, &m.namespace, object_id, Usage { objects: 1, ..Usage::default() })?;
         objects.insert(object_id, LocalObject { meta: m, blocks: HashMap::new(), ref_count: 0 });
         Ok(object_id)
     }
 
     /// Append a block payload to a constructing object.
     pub fn append_block(&self, object_id: ObjectId, index: u32, payload: &[u8]) -> KvResult<()> {
-        // The global resident budget is checked under the same write guard
-        // that performs the insert: a check made under a separate read lock
-        // lets concurrent appends all pass it and overshoot the capacity.
+        // The budgets are checked under the same write guard that performs the
+        // insert: a check made under a separate read lock lets concurrent
+        // appends all pass it and overshoot the capacity.
         let mut objects = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
-        let existing = resident_bytes(&objects);
-        let new_bytes = existing.saturating_add(payload.len() as u64);
-        if new_bytes > self.config.host_capacity_bytes {
-            return Err(KvError::capacity("host capacity exceeded"));
-        }
-        let o = objects.get_mut(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
+        let o = objects.get(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
         if o.meta.lifecycle != LifecycleState::Constructing {
             return Err(KvError::rejected("object is not under construction"));
         }
-        o.blocks.insert(index, payload.to_vec());
+        // A block that is sent again replaces the earlier one.
+        let previous = o.blocks.get(&index).map(|b| b.len() as u64);
+        let count = o.blocks.len() as u64 + u64::from(previous.is_none());
+        if count > crate::bytes::MAX_BLOCKS_PER_OBJECT as u64 {
+            return Err(KvError::invalid_arg("too many blocks"));
+        }
+        let grown = |bytes: u64| bytes.saturating_sub(previous.unwrap_or(0)).saturating_add(payload.len() as u64);
+        if grown(resident_bytes(&objects)) > self.config.host_capacity_bytes {
+            return Err(KvError::capacity("host capacity exceeded"));
+        }
+        let usage = Usage { objects: 1, bytes: grown(o.resident_bytes()), blocks: count };
+        self.check_quota(&objects, &o.meta.namespace, object_id, usage)?;
+        if let Some(o) = objects.get_mut(&object_id) {
+            o.blocks.insert(index, payload.to_vec());
+        }
         Ok(())
     }
 
     /// Commit a constructed object: finalize metadata, verify integrity, index
     /// its reusable prefix and make it (potentially) reusable.
     pub fn commit_object(&self, namespace: &str, compat: &[u8; 32], tokens: &[Token], object_id: ObjectId) -> KvResult<()> {
+        if tokens.len() > crate::bytes::MAX_TOKENS {
+            return Err(KvError::invalid_arg("token sequence too long"));
+        }
         let mut objects = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
         let o = objects.get_mut(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
         if o.meta.lifecycle != LifecycleState::Constructing {
@@ -235,72 +344,122 @@ impl NodeRuntime {
         let mut ordered = HashMap::with_capacity(indices.len());
         for (pos, idx) in indices.iter().enumerate() {
             let payload = o.blocks.get(idx).cloned().ok_or_else(|| KvError::corrupt("missing block"))?;
-            block_ids.push(block_id_for(object_id, pos as u32));
-            shas.push(crate::hash::sha256(&payload));
+            let sha = crate::hash::sha256(&payload);
+            block_ids.push(block_id_for(object_id, pos as u32, &sha));
+            shas.push(sha);
             total += payload.len() as u64;
             ordered.insert(pos as u32, payload);
         }
+        // Everything is prepared on a copy: a refused commit leaves the object
+        // under construction, exactly as it was.
+        let mut meta = o.meta.clone();
+        meta.block_count = block_ids.len() as u32;
+        meta.block_ids = block_ids;
+        meta.byte_size = total;
+        meta.content_digest = crate::integrity::content_digest(&shas);
+        meta.integrity = IntegrityState::Verified;
+        meta.lifecycle = LifecycleState::Committed;
+        meta.residency = ResidencyState::HostResident;
+        meta.persistence = PersistenceState::NonDurable;
+        meta.compat_key = *compat;
+        meta.token_count = tokens.len() as u32;
+        meta.token_end = meta.token_start.checked_add(meta.token_count).ok_or_else(|| KvError::invalid_arg("token range overflows"))?;
+        meta.token_digest = token_digest(tokens);
+        meta.validate()?;
         self.write_host(object_id, &ordered)?;
-        o.blocks = ordered;
-        o.meta.block_ids = block_ids;
-        o.meta.block_count = o.meta.block_ids.len() as u32;
-        o.meta.byte_size = total;
-        o.meta.content_digest = crate::integrity::content_digest(&shas);
-        o.meta.integrity = IntegrityState::Verified;
-        o.meta.lifecycle = LifecycleState::Committed;
-        o.meta.residency = ResidencyState::HostResident;
-        o.meta.compat_key = *compat;
-        o.meta.token_count = tokens.len() as u32;
-        o.meta.token_end = o.meta.token_start.saturating_add(o.meta.token_count);
-        let _ = o.meta.policy_versions;
         // Index the reusable prefix locally.
-        let _ = self.prefixes.commit(namespace, compat, tokens, object_id, o.meta.generation, self.clock.epoch_secs());
+        match self.prefixes.commit(namespace, compat, tokens, object_id, meta.generation, self.clock.epoch_secs()) {
+            Ok(prefix_id) => meta.prefix_id = Some(prefix_id),
+            Err(e) => {
+                for idx in ordered.keys() {
+                    let _ = self.host.remove(&tier_key(object_id, *idx));
+                }
+                return Err(e);
+            }
+        }
+        o.blocks = ordered;
+        o.meta = meta;
+        Ok(())
+    }
+
+    /// Take a commit back that the coordinator refused: the object is under
+    /// construction again, with all its blocks.
+    pub(crate) fn undo_commit(&self, object_id: ObjectId) -> KvResult<()> {
+        let mut objects = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
+        let o = objects.get_mut(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
+        if o.meta.lifecycle != LifecycleState::Committed {
+            return Err(KvError::conflict("object is already in use"));
+        }
+        for idx in o.blocks.keys() {
+            let _ = self.host.remove(&tier_key(object_id, *idx));
+        }
+        self.unindex(&o.meta);
+        o.meta.prefix_id = None;
+        o.meta.lifecycle = LifecycleState::Constructing;
+        o.meta.residency = ResidencyState::Absent;
         Ok(())
     }
 
     /// Longest reusable-prefix lookup in the local registry.
     pub fn lookup(&self, namespace: &str, compat: &[u8; 32], tokens: &[Token]) -> Option<PrefixMatch> {
-        self.prefixes.longest_prefix(namespace, compat, tokens)
+        self.lookup_where(namespace, compat, tokens, |_| true)
+    }
+
+    /// Longest reusable-prefix lookup among the objects that this node can
+    /// serve and `usable` accepts.
+    pub fn lookup_where(
+        &self,
+        namespace: &str,
+        compat: &[u8; 32],
+        tokens: &[Token],
+        usable: impl Fn(&CommittedPrefix) -> bool,
+    ) -> Option<PrefixMatch> {
+        let objects = self.objects.read().ok()?;
+        self.prefixes.longest_prefix_where(namespace, compat, tokens, |c| {
+            objects.get(&c.object_id).is_some_and(LocalObject::is_servable) && usable(c)
+        })
     }
 
     pub fn exact_lookup(&self, namespace: &str, compat: &[u8; 32], tokens: &[Token]) -> Option<PrefixMatch> {
-        self.prefixes.exact(namespace, compat, tokens)
+        let objects = self.objects.read().ok()?;
+        let mut found = self.prefixes.exact(namespace, compat, tokens)?;
+        found.candidates.retain(|c| objects.get(&c.object_id).is_some_and(LocalObject::is_servable));
+        if found.candidates.is_empty() { None } else { Some(found) }
     }
 
-    /// Re-associate a token sequence with an existing object so it can be found
-    /// by prefix lookup (required after recovery/migration, since metadata does
-    /// not store the token list).
+    /// Index an object again under the token sequence it was committed for, so
+    /// it can be found by prefix lookup (required after recovery/migration,
+    /// since metadata records only a digest of the token list). Any other
+    /// sequence is refused: a hit would serve the state of different tokens.
     pub fn index_prefix(&self, namespace: &str, compat: &[u8; 32], tokens: &[Token], object_id: ObjectId) -> KvResult<()> {
+        let mut objects = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
         // Tolerant: a node that does not currently hold the object simply skips,
         // so re-association can be broadcast across a cluster safely.
-        let generation = {
-            let objects = self.objects.read().map_err(|_| KvError::internal("objects lock poisoned"))?;
-            match objects.get(&object_id) {
-                Some(o) => {
-                    // Re-association restores the token index of a committed
-                    // object. It never makes construction state reusable and
-                    // never moves an object into another namespace or
-                    // compatibility identity.
-                    if o.meta.lifecycle == LifecycleState::Constructing {
-                        return Err(KvError::rejected("object is not committed"));
-                    }
-                    if o.meta.namespace != namespace || o.meta.compat_key != *compat {
-                        return Err(KvError::rejected("namespace or compatibility identity does not match the object"));
-                    }
-                    o.meta.generation
-                }
-                None => return Ok(()),
-            }
+        let Some(o) = objects.get_mut(&object_id) else {
+            return Ok(());
         };
-        {
-            let mut objects = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
-            if let Some(o2) = objects.get_mut(&object_id) {
-                o2.meta.compat_key = *compat;
-                o2.meta.token_count = tokens.len() as u32;
-                o2.meta.token_end = o2.meta.token_start.saturating_add(tokens.len() as u32);
-            }
+        // Re-association never makes construction state reusable and never moves
+        // an object into another namespace or compatibility identity.
+        if o.meta.lifecycle == LifecycleState::Constructing {
+            return Err(KvError::rejected("object is not committed"));
         }
-        self.prefixes.commit(namespace, compat, tokens, object_id, generation, self.clock.epoch_secs()).map(|_| ())
+        if o.meta.namespace != namespace || o.meta.compat_key != *compat {
+            return Err(KvError::rejected("namespace or compatibility identity does not match the object"));
+        }
+        if o.meta.matches_tokens(tokens) == Some(false) {
+            return Err(KvError::rejected("the object was committed for another token sequence"));
+        }
+        let prefix_id = self.prefixes.commit(namespace, compat, tokens, object_id, o.meta.generation, self.clock.epoch_secs())?;
+        o.meta.prefix_id = Some(prefix_id);
+        o.meta.token_digest = token_digest(tokens);
+        Ok(())
+    }
+
+    /// The token sequence an object is indexed under on this node.
+    pub fn indexed_tokens(&self, object_id: ObjectId) -> Option<Vec<Token>> {
+        let objects = self.objects.read().ok()?;
+        let m = &objects.get(&object_id)?.meta;
+        self.prefixes.tokens_of(&m.namespace, &m.compat_key, m.prefix_id?)
     }
 
     /// Export the resident block payloads of an object (for migration/replica).
@@ -309,6 +468,9 @@ impl NodeRuntime {
         let o = objects.get(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
         if o.ref_count > 0 {
             return Err(KvError::busy("object is actively leased"));
+        }
+        if matches!(o.meta.lifecycle, LifecycleState::Constructing | LifecycleState::Quarantined) {
+            return Err(KvError::rejected(format!("object is {}", o.meta.lifecycle.as_str())));
         }
         Ok(o.blocks.clone())
     }
@@ -332,18 +494,65 @@ impl NodeRuntime {
             return Err(KvError::integrity("imported object does not match its content digest"));
         }
         let mut meta = meta.clone();
+        meta.validate()?;
+        meta.byte_size = ordered.values().map(|b| b.len() as u64).sum();
+        // Durability and the prefix index are properties of this node.
+        meta.persistence = PersistenceState::NonDurable;
+        meta.prefix_id = None;
         meta.owner = self.node_id;
         meta.owner_boot_id = self.boot_id;
         meta.residency = ResidencyState::HostResident;
         meta.lifecycle = LifecycleState::Resident;
         meta.integrity = IntegrityState::Verified;
         let mut objects = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
+        if let Some(previous) = objects.get(&meta.object_id) {
+            if previous.meta.lifecycle == LifecycleState::Constructing {
+                return Err(KvError::rejected("object is under construction on this node"));
+            }
+            if previous.ref_count > 0 {
+                return Err(KvError::busy("object is actively leased"));
+            }
+            if previous.meta.generation > meta.generation {
+                return Err(KvError::stale_generation("a newer generation of the object is present"));
+            }
+        }
+        let usage = Usage { objects: 1, bytes: meta.byte_size, blocks: ordered.len() as u64 };
+        self.check_quota(&objects, &meta.namespace, meta.object_id, usage)?;
         self.admit_to_host(&objects, meta.object_id, &ordered)?;
         if let Some(previous) = objects.get(&meta.object_id) {
             self.release_replaced(meta.object_id, previous, &ordered);
+            let same = previous.meta.content_digest == meta.content_digest
+                && previous.meta.namespace == meta.namespace
+                && previous.meta.compat_key == meta.compat_key;
+            if same && previous.meta.token_digest == meta.token_digest {
+                meta.prefix_id = previous.meta.prefix_id;
+            } else {
+                self.unindex(&previous.meta);
+            }
+            if same && previous.meta.generation == meta.generation && previous.meta.persistence == PersistenceState::Durable {
+                meta.persistence = PersistenceState::Durable;
+            }
+        }
+        if let Some(prefix_id) = meta.prefix_id {
+            self.prefixes.set_generation(&meta.namespace, &meta.compat_key, prefix_id, meta.object_id, meta.generation);
         }
         objects.insert(meta.object_id, LocalObject { meta, blocks: ordered, ref_count: 0 });
         Ok(())
+    }
+
+    /// Record the generation an object got with its ownership. A durable copy
+    /// is written again, so a restart recovers the same generation.
+    pub(crate) fn adopt_generation(&self, object_id: ObjectId, generation: Generation) -> KvResult<()> {
+        let durable = {
+            let mut objects = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
+            let o = objects.get_mut(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
+            o.meta.generation = generation;
+            if let Some(prefix_id) = o.meta.prefix_id {
+                self.prefixes.set_generation(&o.meta.namespace, &o.meta.compat_key, prefix_id, object_id, generation);
+            }
+            o.meta.persistence == PersistenceState::Durable
+        };
+        if durable { self.persist(object_id) } else { Ok(()) }
     }
 
     /// Promote an object to the accelerator tier (copy bytes host -> device).
@@ -352,7 +561,8 @@ impl NodeRuntime {
         // retire of the object cannot interleave with the tier writes.
         let mut owned = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
         let o = owned.get_mut(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
-        if o.meta.lifecycle != LifecycleState::Resident && o.meta.lifecycle != LifecycleState::Committed {
+        use LifecycleState::{Committed, Demoted, Persisted, Resident};
+        if !matches!(o.meta.lifecycle, Resident | Committed | Demoted | Persisted) || !o.is_complete() {
             return Err(KvError::rejected("object not resident"));
         }
         let mut created: Vec<Vec<u8>> = Vec::new();
@@ -386,6 +596,9 @@ impl NodeRuntime {
         if o.meta.residency != ResidencyState::AcceleratorResident {
             return Err(KvError::rejected("object is not accelerator resident"));
         }
+        if o.meta.lifecycle == LifecycleState::Quarantined {
+            return Err(KvError::rejected("object is quarantined"));
+        }
         // Read every block back before either tier is changed, so a failed
         // read leaves the object fully on the accelerator.
         let mut loaded = Vec::with_capacity(o.blocks.len());
@@ -409,15 +622,20 @@ impl NodeRuntime {
     /// Persist an object durably (atomic block + metadata + manifest commits).
     pub fn persist(&self, object_id: ObjectId) -> KvResult<()> {
         // Snapshot under the read lock, then release it before the write lock.
-        let (mut meta, blocks) = {
+        let object = {
             let objects = self.objects.read().map_err(|_| KvError::internal("objects lock poisoned"))?;
-            let o = objects.get(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
-            (o.meta.clone(), o.blocks.clone())
+            objects.get(&object_id).cloned().ok_or_else(|| KvError::not_found("object unknown"))?
         };
-        if meta.lifecycle == LifecycleState::Constructing {
-            return Err(KvError::rejected("object is not committed"));
+        let LocalObject { mut meta, blocks, .. } = object;
+        if matches!(meta.lifecycle, LifecycleState::Constructing | LifecycleState::Quarantined) {
+            return Err(KvError::rejected(format!("object is {}", meta.lifecycle.as_str())));
         }
         if blocks.len() == meta.block_ids.len() {
+            // A damaged copy must not replace a good durable one.
+            if let Err(e) = check_blocks(&meta, &blocks) {
+                self.quarantine(&meta);
+                return Err(e);
+            }
             meta.persistence = PersistenceState::DurablePending;
             // Block `i` of the resident copy is stored under the i-th recorded
             // block id: that is the name the durable store reads it back by.
@@ -434,14 +652,18 @@ impl NodeRuntime {
         }
         let mut owned = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
         match owned.get_mut(&object_id) {
-            Some(o2) => {
-                o2.meta.persistence = PersistenceState::Durable;
-                o2.meta.lifecycle = LifecycleState::Persisted;
+            Some(o) if o.meta.generation == meta.generation && o.meta.content_digest == meta.content_digest => {
+                o.meta.persistence = PersistenceState::Durable;
+                // The object may have been reclaimed in the meantime.
+                if o.is_complete() && o.meta.lifecycle != LifecycleState::Quarantined {
+                    o.meta.lifecycle = LifecycleState::Persisted;
+                }
             }
+            Some(_) => return Err(KvError::conflict("object changed during persist")),
             None => {
                 // Retired while its durable copy was being written: take the
                 // copy out again so the object cannot return after a restart.
-                let _ = self.durable.remove_object(object_id);
+                self.durable.remove_object(object_id)?;
                 return Err(KvError::not_found("object retired during persist"));
             }
         }
@@ -449,15 +671,19 @@ impl NodeRuntime {
         Ok(())
     }
 
-    /// Restore a persisted object into host residency.
+    /// Restore a persisted object into host residency. The verified durable
+    /// copy also replaces a quarantined resident one.
     pub fn restore(&self, object_id: ObjectId) -> KvResult<()> {
-        let (meta, payloads) = self.durable.load_object(object_id)?;
-        let mut blocks = HashMap::new();
-        for (bid, payload) in payloads {
-            if let Some(idx) = meta.block_ids.iter().position(|b| *b == bid) {
-                blocks.insert(idx as u32, payload);
+        let (mut meta, payloads) = match self.durable.load_object(object_id) {
+            Ok(found) => found,
+            Err(e) => {
+                if is_damage(&e) {
+                    self.durable_copy_is_damaged(object_id);
+                }
+                return Err(e);
             }
-        }
+        };
+        let blocks: HashMap<u32, Vec<u8>> = payloads.into_iter().enumerate().map(|(i, (_, p))| (i as u32, p)).collect();
         let mut owned = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
         // Only what crossed the durable boundary (the manifest) is restored.
         // This also turns away a copy read just before a retire removed the
@@ -465,22 +691,31 @@ impl NodeRuntime {
         if !self.durable.contains(object_id) {
             return Err(KvError::not_found("object is not in the durable store"));
         }
+        if let Some(present) = owned.get(&object_id) {
+            if present.meta.lifecycle == LifecycleState::Constructing {
+                return Err(KvError::rejected("object is under construction"));
+            }
+            if present.meta.content_digest != meta.content_digest {
+                return Err(KvError::stale_generation("the durable copy holds other content"));
+            }
+        }
         // The restored copy becomes host resident: it is charged to the host
         // tier, and refused when the tier cannot hold it.
         self.admit_to_host(&owned, object_id, &blocks)?;
         if let Some(previous) = owned.get(&object_id) {
             self.release_replaced(object_id, previous, &blocks);
-        }
-        if !owned.contains_key(&object_id) {
-            owned.insert(object_id, LocalObject { meta: meta.clone(), blocks, ref_count: 0 });
+            meta = previous.meta.clone();
         } else {
-            owned.get_mut(&object_id).map(|o| { o.blocks = blocks; });
+            meta.prefix_id = None;
+            meta.owner = self.node_id;
+            meta.owner_boot_id = self.boot_id;
         }
-        if let Some(o) = owned.get_mut(&object_id) {
-            o.meta.lifecycle = LifecycleState::Restoring;
-            o.meta.residency = ResidencyState::HostResident;
-            o.meta.lifecycle = LifecycleState::Resident;
-        }
+        let ref_count = owned.get(&object_id).map(|o| o.ref_count).unwrap_or(0);
+        meta.residency = ResidencyState::HostResident;
+        meta.lifecycle = LifecycleState::Resident;
+        meta.integrity = IntegrityState::Verified;
+        meta.persistence = PersistenceState::Durable;
+        owned.insert(object_id, LocalObject { meta, blocks, ref_count });
         drop(owned);
         self.telemetry.record_restore();
         Ok(())
@@ -501,8 +736,11 @@ impl NodeRuntime {
             let _ = self.device.remove(&key);
         }
         o.blocks.clear();
-        o.meta.lifecycle = LifecycleState::Reclaimable;
         o.meta.residency = ResidencyState::Reclaimable;
+        // Only a verified restore ends a quarantine.
+        if o.meta.lifecycle != LifecycleState::Quarantined {
+            o.meta.lifecycle = LifecycleState::Reclaimable;
+        }
         self.telemetry.record_reclaim();
         Ok(())
     }
@@ -510,152 +748,245 @@ impl NodeRuntime {
     /// Retire an object permanently (drop from registry + durable store).
     pub fn retire(&self, object_id: ObjectId) -> KvResult<()> {
         let mut owned = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
-        {
-            let o = owned.get_mut(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
-            if o.ref_count > 0 {
-                return Err(KvError::busy("object is actively leased"));
+        let Some(o) = owned.get(&object_id) else {
+            // A durable object that could not be recovered can still be removed.
+            if self.durable.contains(object_id) {
+                return self.durable.remove_object(object_id);
             }
-            o.meta.lifecycle = LifecycleState::Retired;
-            // A retired object gives its host and accelerator bytes back.
-            for idx in o.blocks.keys() {
-                let key = tier_key(object_id, *idx);
-                let _ = self.host.remove(&key);
-                let _ = self.device.remove(&key);
-            }
+            return Err(KvError::not_found("object unknown"));
+        };
+        if o.ref_count > 0 {
+            return Err(KvError::busy("object is actively leased"));
         }
-        let _ = self.durable.remove_object(object_id);
+        // The durable copy goes first. While it is there the object would come
+        // back after a restart, so a failure leaves the object as it is.
+        self.durable.remove_object(object_id)?;
+        // A retired object gives its host and accelerator bytes back.
+        for idx in o.blocks.keys() {
+            let key = tier_key(object_id, *idx);
+            let _ = self.host.remove(&key);
+            let _ = self.device.remove(&key);
+        }
+        self.unindex(&o.meta);
         owned.remove(&object_id);
         Ok(())
     }
 
-    /// Verify object integrity by re-reading resident/durable content.
-    pub fn verify(&self, object_id: ObjectId) -> KvResult<()> {
-        let objects = self.objects.read().map_err(|_| KvError::internal("objects lock poisoned"))?;
-        let o = objects.get(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
-        let meta = o.meta.clone();
-        // Hash blocks in the same deterministic (sorted-index) order used at commit.
-        let mut keys: Vec<u32> = o.blocks.keys().copied().collect();
-        keys.sort();
-        let mut shas = Vec::with_capacity(keys.len());
-        for k in keys {
-            let p = o.blocks.get(&k).ok_or_else(|| KvError::corrupt("missing block"))?;
-            shas.push(crate::hash::sha256(p));
+    /// Stop serving an object whose content turned out to be damaged.
+    fn quarantine(&self, damaged: &KvMetadata) {
+        self.telemetry.record_integrity_failure();
+        if let Ok(mut objects) = self.objects.write() {
+            if let Some(o) = objects.get_mut(&damaged.object_id) {
+                if o.meta.generation == damaged.generation && o.meta.content_digest == damaged.content_digest {
+                    o.meta.lifecycle = LifecycleState::Quarantined;
+                    o.meta.integrity = IntegrityState::Corrupt;
+                }
+            }
         }
-        let digest = crate::integrity::content_digest(&shas);
-        if digest != meta.content_digest {
-            self.telemetry.record_integrity_failure();
-            return Err(KvError::integrity("object content digest mismatch"));
+    }
+
+    /// The durable copy of an object failed its check. A complete resident copy
+    /// can be persisted again; without one the object is quarantined.
+    fn durable_copy_is_damaged(&self, object_id: ObjectId) {
+        self.telemetry.record_integrity_failure();
+        if let Ok(mut objects) = self.objects.write() {
+            if let Some(o) = objects.get_mut(&object_id) {
+                o.meta.persistence = PersistenceState::Failed;
+                if !o.is_complete() {
+                    o.meta.lifecycle = LifecycleState::Quarantined;
+                    o.meta.integrity = IntegrityState::Corrupt;
+                }
+            }
+        }
+    }
+
+    /// Verify object integrity by re-reading resident/durable content. An object
+    /// that fails is quarantined: it is not served any more.
+    pub fn verify(&self, object_id: ObjectId) -> KvResult<()> {
+        let (meta, resident) = {
+            let objects = self.objects.read().map_err(|_| KvError::internal("objects lock poisoned"))?;
+            let o = objects.get(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
+            if o.meta.lifecycle == LifecycleState::Constructing {
+                return Err(KvError::rejected("object is not committed"));
+            }
+            let resident = if o.blocks.is_empty() && !o.meta.block_ids.is_empty() { None } else { Some(self.check_resident(o)) };
+            (o.meta.clone(), resident)
+        };
+        match resident {
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) => {
+                if is_damage(&e) {
+                    self.quarantine(&meta);
+                }
+                Err(e)
+            }
+            // The resident copy was reclaimed: the durable one is what counts.
+            None if meta.persistence == PersistenceState::Durable => match self.durable.load_object(object_id) {
+                Ok((stored, _)) if stored.content_digest == meta.content_digest => Ok(()),
+                Ok(_) => Err(KvError::stale_generation("the durable copy holds other content")),
+                Err(e) => {
+                    if is_damage(&e) {
+                        self.durable_copy_is_damaged(object_id);
+                    }
+                    Err(e)
+                }
+            },
+            None => Err(KvError::rejected("the object holds no copy to verify")),
+        }
+    }
+
+    /// Check a resident copy: its content digest, and that the tiers hold the
+    /// same bytes.
+    fn check_resident(&self, o: &LocalObject) -> KvResult<()> {
+        check_blocks(&o.meta, &o.blocks)?;
+        for (idx, payload) in &o.blocks {
+            let key = tier_key(o.meta.object_id, *idx);
+            if self.host.read(&key)? != *payload {
+                return Err(KvError::integrity("host tier content mismatch"));
+            }
+            if o.meta.residency == ResidencyState::AcceleratorResident && self.device.load(&key)? != *payload {
+                return Err(KvError::integrity("accelerator content mismatch"));
+            }
         }
         Ok(())
     }
 
     /// Serve the control-plane on a listener. This blocks; run it in a thread.
     pub fn serve(&self, listener: TcpListener) -> KvResult<()> {
-        for stream in listener.incoming() {
-            let stream = match stream {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
+        crate::server::serve_connections(&listener, |stream| {
             let _ = self.serve_conn(stream);
-        }
-        Ok(())
+        })
     }
 
-    pub fn serve_conn(&self, mut stream: TcpStream) -> KvResult<()> {
+    pub fn serve_conn(&self, stream: TcpStream) -> KvResult<()> {
+        crate::server::serve_connection(stream, |op, payload| self.answer(op, payload))
+    }
+
+    /// Answer one request of a peer.
+    fn answer(&self, op: crate::protocol::Op, payload: &[u8]) -> KvResult<Vec<u8>> {
         use crate::protocol::*;
-                loop {
-            let frame = match read_frame(&mut stream) {
-                Ok(f) => f,
-                Err(_) => return Ok(()),
-            };
-            match frame.op {
-                Op::Status => {
-                    let mut b = crate::bytes::Buffer::new();
-                    let s = self.snapshot();
-                    b.len_str(&format!("node={} objects={} host_used={} device_used={} storage_used={} hits={}",
-                        self.node_id, self.object_count(), self.host_used(), self.device_used(), self.storage_used(), s.hits));
-                    let _ = write_frame(&mut stream, frame.request_id, Op::Reply, &b.into_vec());
-                }
-                Op::Lookup => {
-                    match decode_lookup(&frame.payload) {
-                        Ok(msg) => {
-                            let r = self.lookup(&msg.namespace, &msg.compat_key, &msg.tokens);
-                            let res = LookupResult {
-                                prefix_id: r.as_ref().map(|m| m.prefix_id.to_u64()),
-                                token_len: r.as_ref().map(|m| m.token_len).unwrap_or(0),
-                                object_ids: r.map(|m| m.candidates.iter().map(|c| c.object_id).collect()).unwrap_or_default(),
-                            };
-                            let _ = write_frame(&mut stream, frame.request_id, Op::Reply, &encode_lookup_result(&res));
-                        }
-                        Err(_) => { let _ = write_err(&mut stream, frame.request_id, &KvError::protocol("bad lookup")); }
-                    }
-                }
-                Op::FetchBlocks => {
-                    match decode_fetch_blocks(&frame.payload) {
-                        Ok(msg) => {
-                            let objects = self.objects.read().ok();
-                            let payloads = objects.and_then(|m| m.get(&msg.object_id).cloned());
-                            match payloads {
-                                Some(o) => {
-                                    let mut b = crate::bytes::Buffer::new();
-                                    b.u32(o.blocks.len() as u32);
-                                    for (idx, p) in o.blocks.iter() {
-                                        b.u32(*idx);
-                                        b.len_bytes(p);
-                                    }
-                                    // A reply that cannot be framed is reported, never dropped:
-                                    // the peer would otherwise wait for an answer that never comes.
-                                    if let Err(e) = write_frame(&mut stream, frame.request_id, Op::Reply, &b.into_vec()) {
-                                        let _ = write_err(&mut stream, frame.request_id, &e);
-                                    }
-                                }
-                                None => { let _ = write_err(&mut stream, frame.request_id, &KvError::not_found("object unknown")); }
-                            }
-                        }
-                        Err(_) => { let _ = write_err(&mut stream, frame.request_id, &KvError::protocol("bad fetch")); }
-                    }
-                }
-                _ => { let _ = write_err(&mut stream, frame.request_id, &KvError::protocol("unhandled op")); }
+        let mut b = crate::bytes::Buffer::new();
+        match op {
+            Op::Status => {
+                b.len_str(&format!("node={} objects={} host_used={} device_used={} storage_used={} hits={}",
+                    self.node_id, self.object_count(), self.host_used(), self.device_used(), self.storage_used(), self.snapshot().hits));
             }
+            Op::Stats => {
+                b.len_str(&self.snapshot().to_string());
+            }
+            Op::Lookup => {
+                let msg = decode_lookup(payload)?;
+                let found = self.lookup(&msg.namespace, &msg.compat_key, &msg.tokens);
+                self.record_lookup(found.as_ref().map(|m| m.token_len), msg.tokens.len());
+                return Ok(encode_lookup_result(&LookupResult {
+                    prefix_id: found.as_ref().map(|m| m.prefix_id.to_u64()),
+                    token_len: found.as_ref().map(|m| m.token_len).unwrap_or(0),
+                    object_ids: found.map(|m| m.candidates.iter().map(|c| c.object_id).collect()).unwrap_or_default(),
+                }));
+            }
+            Op::FetchBlocks => {
+                let msg = decode_fetch_blocks(payload)?;
+                let o = {
+                    let objects = self.objects.read().map_err(|_| KvError::internal("objects lock poisoned"))?;
+                    objects.get(&msg.object_id).cloned().ok_or_else(|| KvError::not_found("object unknown"))?
+                };
+                if o.meta.generation.get() < msg.from_generation {
+                    return Err(KvError::stale_generation("this node holds an older generation"));
+                }
+                if !o.is_servable() || !o.is_complete() {
+                    return Err(KvError::not_ready(format!("no resident copy to serve, the object is {}", o.meta.lifecycle.as_str())));
+                }
+                b.u32(o.blocks.len() as u32);
+                for idx in 0..o.blocks.len() as u32 {
+                    b.u32(idx);
+                    b.len_bytes(o.blocks.get(&idx).ok_or_else(|| KvError::corrupt("missing block"))?);
+                }
+            }
+            Op::ObjectOp => {
+                let msg = decode_object_op(payload)?;
+                let target = Tier::from_code(msg.target_tier).ok_or_else(|| KvError::protocol("bad target tier"))?;
+                let expected = match msg.kind {
+                    ObjectOpKind::Promote => Tier::Accelerator,
+                    ObjectOpKind::Demote | ObjectOpKind::Restore => Tier::Host,
+                    ObjectOpKind::Persist => Tier::Storage,
+                    ObjectOpKind::Reclaim | ObjectOpKind::Retire => Tier::Absent,
+                };
+                // `Absent` leaves the tier to the operation.
+                if target != expected && target != Tier::Absent {
+                    return Err(KvError::invalid_arg(format!("{} does not lead to the {} tier", msg.kind.as_str(), target.as_str())));
+                }
+                match msg.kind {
+                    ObjectOpKind::Promote => self.promote_to_accelerator(msg.object_id)?,
+                    ObjectOpKind::Demote => self.demote_to_host(msg.object_id)?,
+                    ObjectOpKind::Persist => self.persist(msg.object_id)?,
+                    ObjectOpKind::Restore => self.restore(msg.object_id)?,
+                    ObjectOpKind::Reclaim => self.reclaim(msg.object_id)?,
+                    ObjectOpKind::Retire => self.retire(msg.object_id)?,
+                }
+            }
+            _ => return Err(KvError::unsupported(format!("a node does not serve {:?}", op))),
+        }
+        Ok(b.into_vec())
+    }
+
+    /// Count a lookup of `asked` tokens that found a prefix of `found`.
+    pub(crate) fn record_lookup(&self, found: Option<usize>, asked: usize) {
+        match found {
+            Some(len) => {
+                self.telemetry.record_hit();
+                self.telemetry.record_tokens_reused(len as u64);
+                if len == asked {
+                    self.telemetry.record_exact_hit();
+                } else {
+                    self.telemetry.record_longest_prefix_hit();
+                }
+            }
+            None => self.telemetry.record_miss(),
         }
     }
+}
+
+/// Check blocks against the committed content digest, in block order.
+fn check_blocks(meta: &KvMetadata, blocks: &HashMap<u32, Vec<u8>>) -> KvResult<()> {
+    let mut shas = Vec::with_capacity(meta.block_ids.len());
+    for idx in 0..meta.block_ids.len() as u32 {
+        shas.push(crate::hash::sha256(blocks.get(&idx).ok_or_else(|| KvError::corrupt("missing block"))?));
+    }
+    if crate::integrity::content_digest(&shas) != meta.content_digest {
+        return Err(KvError::integrity("object content digest mismatch"));
+    }
+    Ok(())
 }
 
 fn key_of(bid: BlockId) -> Vec<u8> {
     bid.to_u128().to_be_bytes().to_vec()
 }
 
-/// Identity of block `index` of `object_id`.
-///
-/// A block id names the block's durable file and its host / accelerator tier
-/// entries, so it has to be unique to the object. Deriving it from the node
-/// and the index alone gave every object on a node the same ids.
-fn block_id_for(object_id: ObjectId, index: u32) -> BlockId {
-    let mut seed = [0u8; 20];
-    seed[..16].copy_from_slice(&object_id.to_u128().to_be_bytes());
-    seed[16..].copy_from_slice(&index.to_be_bytes());
-    let digest = crate::hash::sha256(&seed);
+/// The first 16 bytes of a SHA-256 digest as a block id.
+fn digest_id(parts: &[&[u8]]) -> BlockId {
+    let digest = crate::hash::sha256(&parts.concat());
     let mut id = [0u8; 16];
     id.copy_from_slice(&digest[..16]);
     BlockId::from_u128(u128::from_be_bytes(id))
 }
 
+/// Identity of block `index` of `object_id` with the given content.
+///
+/// A block id names the block's durable file, so it has to be unique to the
+/// object, and different for different content: an object that is stored again
+/// must not overwrite the files that the committed copy consists of.
+fn block_id_for(object_id: ObjectId, index: u32, sha: &[u8; 32]) -> BlockId {
+    digest_id(&[&object_id.to_u128().to_be_bytes(), &index.to_be_bytes(), sha])
+}
+
 /// Host / accelerator tier key of block `index` of `object_id`.
 fn tier_key(object_id: ObjectId, index: u32) -> Vec<u8> {
-    key_of(block_id_for(object_id, index))
+    key_of(digest_id(&[&object_id.to_u128().to_be_bytes(), &index.to_be_bytes()]))
 }
 
 /// Bytes held resident by every object in the registry.
 fn resident_bytes(objects: &HashMap<ObjectId, LocalObject>) -> u64 {
-    objects.values().map(|o| o.blocks.values().map(|b| b.len()).sum::<usize>() as u64).sum()
-}
-
-fn write_err<W: std::io::Write>(w: &mut W, request_id: u64, e: &KvError) -> KvResult<()> {
-    use crate::protocol::*;
-    let mut b = crate::bytes::Buffer::new();
-    b.u32(e.kind() as u32);
-    b.len_str(&e.message);
-    write_frame(w, request_id, Op::ErrCode, &b.into_vec())
+    objects.values().map(LocalObject::resident_bytes).sum()
 }
 
 #[cfg(test)]
@@ -924,7 +1255,8 @@ mod tests {
         let dir = dir_for("reassociate");
         let n = open(&dir, 1, 1 << 20, None);
         let id = build(&n, 110, &[vec![1u8; 64]]);
-        let tokens = [9u32, 8, 7];
+        // The sequence `build` commits the object for.
+        let tokens = [110u32, 1, 2];
         let other_model = [8u8; 32];
         assert_eq!(n.index_prefix("ns", &other_model, &tokens, id).unwrap_err().kind(), ErrorKind::Rejected);
         assert!(n.lookup("ns", &other_model, &tokens).is_none(), "hit under a different compatibility key");
@@ -1104,6 +1436,13 @@ mod tests {
         let id = ObjectId::from_u128(0x222);
         n.create_object("ns", KvMetadata::new(id, Generation::one(), "ns")).unwrap();
         n.append_block(id, 0, &vec![0u8; MAX_FRAME_PAYLOAD]).unwrap();
+        {
+            // Committed by hand: hashing so many bytes takes long in a debug build.
+            let mut objects = n.objects.write().unwrap();
+            let o = objects.get_mut(&id).unwrap();
+            o.meta.lifecycle = LifecycleState::Committed;
+            o.meta.block_ids = vec![BlockId::from_u128(1)];
+        }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let mut first = None;
@@ -1119,11 +1458,11 @@ mod tests {
             if let Ok(mut peer) = TcpStream::connect(addr) {
                 let fetch = encode_fetch_blocks(&FetchBlocksMsg { object_id: id, from_generation: 0 });
                 if write_frame(&mut peer, 1, Op::FetchBlocks, &fetch).is_ok() && write_frame(&mut peer, 2, Op::Status, b"").is_ok() {
-                    first = read_frame(&mut peer).ok().map(|f| (f.request_id, f.op));
+                    first = read_frame(&mut peer).ok().map(|f| (f.request_id, f.op, crate::protocol::decode_error(&f.payload).kind()));
                 }
             }
         });
-        assert_eq!(first, Some((1, Op::ErrCode)), "the fetch must be answered with a structured error");
+        assert_eq!(first, Some((1, Op::ErrCode, ErrorKind::Protocol)), "the fetch must be answered with a structured error");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

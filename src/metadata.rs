@@ -14,8 +14,23 @@ use crate::lifecycle::{
     IntegrityState, LifecycleState, PersistenceState, ReplicaState, ResidencyState,
 };
 
-/// The metadata serialization format version.
-pub const METADATA_FORMAT_VERSION: u32 = 1;
+/// The metadata serialization format version. Version 2 added `token_digest`;
+/// version 1 is still read.
+pub const METADATA_FORMAT_VERSION: u32 = 2;
+
+/// Most bytes in a `dtype` or device name.
+const MAX_SHORT_LEN: usize = 256;
+
+/// Identity of a token sequence. Metadata records this digest instead of the
+/// tokens, so an object is only ever indexed under the sequence it was
+/// committed for.
+pub fn token_digest(tokens: &[crate::id::Token]) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(tokens.len() * 4);
+    for t in tokens {
+        bytes.extend_from_slice(&t.to_be_bytes());
+    }
+    crate::hash::sha256(&bytes)
+}
 
 /// A replica/placement record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,9 +93,24 @@ pub struct KvMetadata {
     pub content_digest: [u8; 32],
     /// SHA-256 manifest anchor over metadata + content digest.
     pub manifest_anchor: [u8; 32],
+    /// Digest of the committed token sequence (see [`token_digest`]). All zero
+    /// while it is not known: before the commit, and in metadata of version 1.
+    pub token_digest: [u8; 32],
 }
 
 impl KvMetadata {
+    /// Whether `tokens` is the sequence this object was committed for. `None`
+    /// when the metadata cannot tell and only the length can be compared.
+    pub fn matches_tokens(&self, tokens: &[crate::id::Token]) -> Option<bool> {
+        if self.token_count as usize != tokens.len() {
+            Some(false)
+        } else if self.token_digest == [0u8; 32] {
+            None
+        } else {
+            Some(self.token_digest == token_digest(tokens))
+        }
+    }
+
     /// Produce a builder starting with a fresh object id and generation.
     pub fn new(object_id: ObjectId, generation: Generation, namespace: impl Into<String>) -> KvMetadata {
         KvMetadata {
@@ -129,6 +159,7 @@ impl KvMetadata {
             owner_boot_id: 0,
             content_digest: [0u8; 32],
             manifest_anchor: [0u8; 32],
+            token_digest: [0u8; 32],
         }
     }
 
@@ -160,7 +191,8 @@ impl KvMetadata {
         crate::integrity::manifest_anchor(&self.encode(), &self.content_digest)
     }
 
-    /// Validate internal consistency. Returns an error on any corruption.
+    /// Validate internal consistency. Returns an error on any corruption, and
+    /// for every field that `decode` would refuse to read back.
     pub fn validate(&self) -> KvResult<()> {
         if self.object_id.is_zero() {
             return Err(KvError::invalid_arg("metadata has zero object id"));
@@ -176,6 +208,19 @@ impl KvMetadata {
         }
         if self.block_count > crate::bytes::MAX_BLOCKS_PER_OBJECT as u32 {
             return Err(KvError::invalid_arg("too many blocks"));
+        }
+        let names = [&self.model_identity, &self.model_revision, &self.tokenizer_identity, &self.engine_compat, &self.sequence_id];
+        if names.iter().any(|n| n.len() > crate::bytes::MAX_MSG_LEN) {
+            return Err(KvError::invalid_arg("identity string too long"));
+        }
+        if self.dtype.len() > MAX_SHORT_LEN || self.device_compat.iter().any(|d| d.len() > MAX_SHORT_LEN) {
+            return Err(KvError::invalid_arg("dtype or device name too long"));
+        }
+        if self.device_compat.len() > crate::bytes::MAX_NODES
+            || self.replicas.len() > crate::bytes::MAX_NODES
+            || self.lineage_children.len() > crate::bytes::MAX_TOKENS
+        {
+            return Err(KvError::invalid_arg("too many devices, replicas or lineage children"));
         }
         if self.token_count as u64 * 16 > self.byte_size && self.byte_size > 0 {
             // Heuristic: byte_size should be at least roughly token_count * elemsize.
@@ -262,6 +307,7 @@ impl KvMetadata {
         b.u128(self.owner_boot_id);
         b.len_bytes(&self.content_digest);
         b.len_bytes(&self.manifest_anchor);
+        b.len_bytes(&self.token_digest);
         b.into_vec()
     }
 
@@ -269,14 +315,13 @@ impl KvMetadata {
     pub fn decode(data: &[u8]) -> KvResult<KvMetadata> {
         let mut c = Cursor::new(data);
         let ver = c.u32()?;
-        if ver != METADATA_FORMAT_VERSION {
+        if ver == 0 || ver > METADATA_FORMAT_VERSION {
             return Err(KvError::invalid_format(format!("unsupported metadata version {}", ver)));
         }
         let object_id = ObjectId::from_u128(c.u128()?);
         let generation = Generation::new(c.u64()?);
         let namespace = c.len_str(crate::bytes::MAX_NAMESPACE_LEN)?;
-        let mut compat_key = [0u8; 32];
-        compat_key.copy_from_slice(c.len_bytes(32)?.as_slice());
+        let compat_key = c.len_array::<32>()?;
         let model_identity = c.len_str(crate::bytes::MAX_MSG_LEN)?;
         let model_revision = c.len_str(crate::bytes::MAX_MSG_LEN)?;
         let tokenizer_identity = c.len_str(crate::bytes::MAX_MSG_LEN)?;
@@ -294,7 +339,7 @@ impl KvMetadata {
             block_ids.push(BlockId::from_u128(c.u128()?));
         }
         let byte_size = c.u64()?;
-        let dtype = c.len_str(256)?;
+        let dtype = c.len_str(MAX_SHORT_LEN)?;
         let head_count = c.u32()?;
         let head_dim = c.u32()?;
         let layer_start = c.u32()?;
@@ -306,7 +351,7 @@ impl KvMetadata {
         }
         let mut device_compat = Vec::with_capacity(dc as usize);
         for _ in 0..dc {
-            device_compat.push(c.len_str(256)?);
+            device_compat.push(c.len_str(MAX_SHORT_LEN)?);
         }
         let created_epoch = c.u64()?;
         let last_access_epoch = c.u64()?;
@@ -362,10 +407,9 @@ impl KvMetadata {
         };
         let authority_epoch = c.u64()?;
         let owner_boot_id = c.u128()?;
-        let mut content_digest = [0u8; 32];
-        content_digest.copy_from_slice(c.len_bytes(32)?.as_slice());
-        let mut manifest_anchor = [0u8; 32];
-        manifest_anchor.copy_from_slice(c.len_bytes(32)?.as_slice());
+        let content_digest = c.len_array::<32>()?;
+        let manifest_anchor = c.len_array::<32>()?;
+        let token_digest = if ver >= 2 { c.len_array::<32>()? } else { [0u8; 32] };
         c.finish()?;
         Ok(KvMetadata {
             object_id, generation, namespace, compat_key, model_identity,
@@ -377,7 +421,7 @@ impl KvMetadata {
             persistence, integrity, lifecycle, residency, owner, prefix_id,
             lineage_parent, lineage_children, replicas, expiry_epoch, priority,
             policy_versions, authority_epoch, owner_boot_id, content_digest,
-            manifest_anchor,
+            manifest_anchor, token_digest,
         })
     }
 }
@@ -438,6 +482,31 @@ mod tests {
         assert_eq!(d.owner_boot_id, m.owner_boot_id);
         assert_eq!(d.prefix_id, Some(PrefixId::from_u64(7)));
         assert_eq!(d.lineage_children, m.lineage_children);
+    }
+
+    #[test]
+    fn metadata_of_version_1_is_still_read() {
+        let mut m = sample();
+        m.token_count = 3;
+        m.token_digest = token_digest(&[1, 2, 3]);
+        assert_eq!(m.matches_tokens(&[1, 2, 3]), Some(true));
+        assert_eq!(m.matches_tokens(&[1, 2, 4]), Some(false));
+        // Version 1 ends before the token digest.
+        let mut bytes = m.encode();
+        bytes.truncate(bytes.len() - 36);
+        bytes[..4].copy_from_slice(&1u32.to_be_bytes());
+        let old = KvMetadata::decode(&bytes).unwrap();
+        assert_eq!(old.block_ids, m.block_ids);
+        assert_eq!(old.matches_tokens(&[1, 2, 4]), None, "only the length is known");
+        assert_eq!(old.matches_tokens(&[1, 2]), Some(false));
+    }
+
+    #[test]
+    fn validate_refuses_what_decode_would_refuse() {
+        let mut m = sample();
+        m.dtype = "x".repeat(300);
+        assert!(m.validate().is_err());
+        assert!(KvMetadata::decode(&m.encode()).is_err());
     }
 
     #[test]

@@ -62,6 +62,8 @@ impl Node {
 struct Trie {
     nodes: Vec<Node>,
     root: PrefixId,
+    /// Nodes that belong to no committed prefix any more and are reused.
+    free: Vec<PrefixId>,
 }
 
 impl Default for Trie {
@@ -76,6 +78,41 @@ impl Trie {
         Trie {
             nodes: vec![Node::root(root)],
             root,
+            free: Vec::new(),
+        }
+    }
+
+    /// A new child of `parent`.
+    fn add_child(&mut self, parent: PrefixId, edge: Token) -> KvResult<PrefixId> {
+        let id = match self.free.pop() {
+            Some(id) => {
+                *self.node_mut(id).ok_or_else(|| KvError::internal("dangling free node"))? = Node::child(id, edge, parent);
+                id
+            }
+            None => {
+                let id = PrefixId(self.nodes.len() as u64 + 1);
+                self.nodes.push(Node::child(id, edge, parent));
+                id
+            }
+        };
+        self.node_mut(parent).ok_or_else(|| KvError::internal("dangling node"))?.children.insert(edge, id);
+        Ok(id)
+    }
+
+    /// Give back `id` and its ancestors as far as nothing is committed there
+    /// or below.
+    fn prune(&mut self, mut id: PrefixId) {
+        while let Some(node) = self.node(id) {
+            let Some(parent) = node.parent else { return };
+            if !node.children.is_empty() || !node.committed.is_empty() {
+                return;
+            }
+            let edge = node.edge;
+            if let Some(p) = self.node_mut(parent) {
+                p.children.remove(&edge);
+            }
+            self.free.push(id);
+            id = parent;
         }
     }
 
@@ -151,7 +188,7 @@ impl PrefixStore {
             return Err(KvError::invalid_arg("token sequence too long"));
         }
         let key = Self::key(ns, compat);
-        let mut map = self.indexes.write().expect("prefix lock poisoned");
+        let mut map = self.indexes.write().map_err(|_| KvError::internal("prefix lock poisoned"))?;
         let trie = map.entry(key).or_insert_with(Trie::new);
         let mut current = trie.root;
         for &tok in tokens {
@@ -162,13 +199,7 @@ impl PrefixStore {
             if let Some(next) = next {
                 current = next;
             } else {
-                let new_id = PrefixId(trie.nodes.len() as u64 + 1);
-                trie.nodes.push(Node::child(new_id, tok, current));
-                let c = trie
-                    .node_mut(current)
-                    .ok_or_else(|| KvError::internal("dangling node"))?;
-                c.children.insert(tok, new_id);
-                current = new_id;
+                current = trie.add_child(current, tok)?;
             }
         }
         // Record the committed prefix at the terminal node.
@@ -193,6 +224,50 @@ impl PrefixStore {
         Ok(current)
     }
 
+    /// Remove an object from the prefix it is committed under. Other objects
+    /// and other prefixes are not affected.
+    pub fn remove(&self, ns: &str, compat: &[u8; 32], prefix_id: PrefixId, object_id: ObjectId) {
+        let Ok(mut map) = self.indexes.write() else {
+            return;
+        };
+        let key = Self::key(ns, compat);
+        let Some(trie) = map.get_mut(&key) else {
+            return;
+        };
+        if let Some(node) = trie.node_mut(prefix_id) {
+            node.committed.retain(|c| c.object_id != object_id);
+            trie.prune(prefix_id);
+        }
+        if trie.node(trie.root).is_some_and(|r| r.children.is_empty() && r.committed.is_empty()) {
+            map.remove(&key);
+        }
+    }
+
+    /// Record a newer generation of an object that is already indexed.
+    pub fn set_generation(&self, ns: &str, compat: &[u8; 32], prefix_id: PrefixId, object_id: ObjectId, generation: Generation) {
+        if let Ok(mut map) = self.indexes.write() {
+            if let Some(node) = map.get_mut(&Self::key(ns, compat)).and_then(|t| t.node_mut(prefix_id)) {
+                for c in node.committed.iter_mut().filter(|c| c.object_id == object_id) {
+                    c.generation = generation;
+                }
+            }
+        }
+    }
+
+    /// The token sequence that leads to a prefix.
+    pub fn tokens_of(&self, ns: &str, compat: &[u8; 32], prefix_id: PrefixId) -> Option<Vec<Token>> {
+        let map = self.indexes.read().ok()?;
+        let trie = map.get(&Self::key(ns, compat))?;
+        let mut node = trie.node(prefix_id)?;
+        let mut tokens = Vec::new();
+        while let Some(parent) = node.parent {
+            tokens.push(node.edge);
+            node = trie.node(parent)?;
+        }
+        tokens.reverse();
+        Some(tokens)
+    }
+
     /// Exact-prefix lookup: the committed sequence must consume all tokens.
     pub fn exact(&self, ns: &str, compat: &[u8; 32], tokens: &[Token]) -> Option<PrefixMatch> {
         let map = self.indexes.read().ok()?;
@@ -215,6 +290,18 @@ impl PrefixStore {
 
     /// Longest reusable-prefix lookup.
     pub fn longest_prefix(&self, ns: &str, compat: &[u8; 32], tokens: &[Token]) -> Option<PrefixMatch> {
+        self.longest_prefix_where(ns, compat, tokens, |_| true)
+    }
+
+    /// Longest reusable-prefix lookup among the candidates that `usable`
+    /// accepts. A shorter prefix is found when nothing at a longer one is.
+    pub fn longest_prefix_where(
+        &self,
+        ns: &str,
+        compat: &[u8; 32],
+        tokens: &[Token],
+        usable: impl Fn(&CommittedPrefix) -> bool,
+    ) -> Option<PrefixMatch> {
         let map = self.indexes.read().ok()?;
         let trie = map.get(&Self::key(ns, compat))?;
         let mut current = trie.root;
@@ -229,12 +316,9 @@ impl PrefixStore {
             current = next;
             depth += 1;
             let node = trie.node(current)?;
-            if !node.committed.is_empty() {
-                best = Some(PrefixMatch {
-                    prefix_id: current,
-                    token_len: depth,
-                    candidates: node.committed.clone(),
-                });
+            let candidates: Vec<CommittedPrefix> = node.committed.iter().filter(|c| usable(c)).cloned().collect();
+            if !candidates.is_empty() {
+                best = Some(PrefixMatch { prefix_id: current, token_len: depth, candidates });
             }
         }
         best
@@ -263,7 +347,7 @@ impl PrefixStore {
     pub fn total_nodes(&self) -> usize {
         self.indexes
             .read()
-            .map(|m| m.values().map(|t| t.nodes.len()).sum())
+            .map(|m| m.values().map(|t| t.nodes.len() - t.free.len()).sum())
             .unwrap_or(0)
     }
 }
@@ -275,6 +359,43 @@ mod tests {
 
     const C: [u8; 32] = [7u8; 32];
     const C2: [u8; 32] = [8u8; 32];
+
+    #[test]
+    fn a_removed_object_gives_its_nodes_back() {
+        let s = PrefixStore::new();
+        let (a, b) = (ObjectId::from_u128(1), ObjectId::from_u128(2));
+        let shared = s.commit("ns", &C, &[1, 2], a, Generation::one(), 0).unwrap();
+        let longer = s.commit("ns", &C, &[1, 2, 3, 4], b, Generation::one(), 0).unwrap();
+        assert_eq!(s.tokens_of("ns", &C, longer), Some(vec![1, 2, 3, 4]));
+        assert_eq!(s.total_nodes(), 5);
+        // The shared prefix stays while the longer one needs its nodes.
+        s.remove("ns", &C, shared, a);
+        assert_eq!(s.total_nodes(), 5);
+        assert!(s.longest_prefix("ns", &C, &[1, 2]).is_none());
+        assert_eq!(s.longest_prefix("ns", &C, &[1, 2, 3, 4]).unwrap().token_len, 4);
+        // Freed nodes are used again.
+        s.commit("ns", &C, &[1, 2], a, Generation::one(), 0).unwrap();
+        s.remove("ns", &C, longer, b);
+        assert_eq!(s.total_nodes(), 3);
+        s.commit("ns", &C, &[1, 9, 8], b, Generation::one(), 0).unwrap();
+        assert_eq!(s.total_nodes(), 5);
+        assert_eq!(s.longest_prefix("ns", &C, &[1, 9, 8]).unwrap().candidates[0].object_id, b);
+        assert!(s.longest_prefix("ns", &C, &[1, 2, 3]).is_some_and(|m| m.token_len == 2));
+        // A group without any object is gone.
+        let id = s.commit("other", &C, &[5], a, Generation::one(), 0).unwrap();
+        s.remove("other", &C, id, a);
+        assert_eq!(s.groups(), 1);
+    }
+
+    #[test]
+    fn a_filtered_lookup_falls_back_to_a_shorter_prefix() {
+        let s = PrefixStore::new();
+        let (a, b) = (ObjectId::from_u128(1), ObjectId::from_u128(2));
+        s.commit("ns", &C, &[1], a, Generation::one(), 0).unwrap();
+        s.commit("ns", &C, &[1, 2], b, Generation::one(), 0).unwrap();
+        let m = s.longest_prefix_where("ns", &C, &[1, 2], |c| c.object_id != b).unwrap();
+        assert_eq!((m.token_len, m.candidates.len()), (1, 1));
+    }
 
     #[test]
     fn exact_and_longest() {

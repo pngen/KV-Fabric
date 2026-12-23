@@ -26,6 +26,20 @@ impl LeaseKind {
             LeaseKind::Write => "write",
         }
     }
+    /// Code of the kind on the wire.
+    pub fn code(self) -> u8 {
+        match self {
+            LeaseKind::Read => 1,
+            LeaseKind::Write => 2,
+        }
+    }
+    pub fn from_code(c: u8) -> Option<LeaseKind> {
+        match c {
+            1 => Some(LeaseKind::Read),
+            2 => Some(LeaseKind::Write),
+            _ => None,
+        }
+    }
 }
 
 /// A single lease grant.
@@ -127,6 +141,28 @@ impl LeaseRegistry {
             Ok(())
         } else {
             Err(KvError::not_found("object has no leases"))
+        }
+    }
+
+    /// Drop the leases that earlier boots of `holder` left on an object. The
+    /// caller has checked that `boot` is the current one.
+    pub fn drop_replaced_boots(&self, object: ObjectId, holder: NodeId, boot: u128) {
+        self.drop_where(object, |l| l.holder == holder && l.holder_boot != boot);
+    }
+
+    /// Drop every lease on an object whose ownership ended.
+    pub fn drop_object(&self, object: ObjectId) {
+        self.drop_where(object, |_| true);
+    }
+
+    fn drop_where(&self, object: ObjectId, drop: impl Fn(&Lease) -> bool) {
+        if let Ok(mut map) = self.leases.write() {
+            if let Some(v) = map.get_mut(&object) {
+                v.retain(|l| !drop(l));
+                if v.is_empty() {
+                    map.remove(&object);
+                }
+            }
         }
     }
 

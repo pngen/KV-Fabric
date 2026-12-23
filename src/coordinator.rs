@@ -8,7 +8,7 @@
 //! restart.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::config::Config;
 use crate::error::{KvError, KvResult};
 use crate::id::{Generation, NodeId, ObjectId, Token};
-use crate::lease::{LeaseKind, LeaseRegistry};
+use crate::lease::{Lease, LeaseKind, LeaseRegistry};
+use crate::lifecycle::LifecycleState;
 use crate::metadata::KvMetadata;
 use crate::prefix::{PrefixMatch, PrefixStore};
 use crate::time::Clock;
@@ -57,9 +58,9 @@ pub struct Coordinator {
     prefixes: PrefixStore,
     leases: LeaseRegistry,
     snapshot_dir: Option<PathBuf>,
-    /// Serializes snapshot writes, so each one records a state at least as new
-    /// as the one written before it.
-    snapshot_lock: Mutex<()>,
+    /// Serializes the changes of the durable state. A change is written to the
+    /// snapshot first and applied in memory only when that succeeded.
+    change_lock: Mutex<()>,
     rng: Mutex<crate::rng::Xoshiro256>,
 }
 
@@ -78,6 +79,7 @@ impl Coordinator {
         let rng = crate::rng::os_rng();
         if let Some(dir) = &snapshot_dir {
             std::fs::create_dir_all(dir).map_err(|e| KvError::io(format!("create coord dir: {}", e)))?;
+            crate::persistence::sweep_temp_files(dir);
         }
         let mut coord = Coordinator {
             config: config.clone(),
@@ -88,7 +90,7 @@ impl Coordinator {
             prefixes: PrefixStore::new(),
             leases: LeaseRegistry::new(),
             snapshot_dir,
-            snapshot_lock: Mutex::new(()),
+            change_lock: Mutex::new(()),
             rng: Mutex::new(rng),
         };
         // Recover durable state (epoch, objects).
@@ -96,6 +98,9 @@ impl Coordinator {
         // Advancing the epoch invalidates all authority from before restart.
         let e = coord.epoch.load(Ordering::SeqCst).saturating_add(1);
         coord.epoch.store(e, Ordering::SeqCst);
+        // The epoch is durable before anybody sees it. Otherwise the next start
+        // would hand out the same one again.
+        coord.write_snapshot(&coord.objects_list())?;
         Ok(coord)
     }
 
@@ -120,13 +125,8 @@ impl Coordinator {
         let epoch = self.epoch();
         let rec = NodeRecord { node_id, boot_id, addr, last_epoch: epoch, capabilities: caps };
         let mut nodes = self.nodes.write().map_err(|_| KvError::internal("nodes lock poisoned"))?;
-        if let Some(existing) = nodes.get(&node_id) {
-            if existing.boot_id != boot_id {
-                // A restarted node with the same id is a new authoritative boot.
-            }
-        }
+        // A restarted node with the same id is a new authoritative boot.
         nodes.insert(node_id, rec);
-        let _ = self.maybe_snapshot();
         Ok(RegisterResult { epoch, node_id })
     }
 
@@ -162,49 +162,138 @@ impl Coordinator {
         Some((o.owner, o.owner_boot, o.authority_epoch))
     }
 
-    /// Register a committed object and its prefix into the global index.
+    /// Whether the recorded owner of an object still has authority over it.
+    fn owner_is_current(&self, nodes: &HashMap<NodeId, NodeRecord>, st: &ObjectState) -> bool {
+        st.authority_epoch == self.epoch() && require_current_boot(nodes, st.owner, st.owner_boot).is_ok()
+    }
+
+    /// Record the ownership of a committed object.
+    ///
+    /// An object is accepted when its generation is newer than the recorded
+    /// one. The same content is also accepted again when the recorded owner
+    /// lost its authority, which every restart causes: the claiming node then
+    /// becomes the owner, at the recorded generation or a newer one.
     pub fn register_object(&self, meta: &KvMetadata, owner: NodeId, owner_boot: u128) -> KvResult<()> {
-        let epoch = self.epoch();
-        if meta.lifecycle != crate::lifecycle::LifecycleState::Committed
-            && meta.lifecycle != crate::lifecycle::LifecycleState::Resident {
+        use LifecycleState::{Constructing, Invalid, Quarantined, Retired};
+        if matches!(meta.lifecycle, Constructing | Invalid | Quarantined | Retired) {
             return Err(KvError::rejected("only committed objects may be registered"));
         }
-        {
+        meta.validate()?;
+        let _change = self.change_lock.lock().map_err(|_| KvError::internal("change lock poisoned"))?;
+        let state = {
             // Ownership is only recorded for the boot the node is registered
             // with now (the registry is always locked before the objects).
             let nodes = self.nodes.read().map_err(|_| KvError::internal("nodes lock poisoned"))?;
             require_current_boot(&nodes, owner, owner_boot)?;
-            let mut objects = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
+            let objects = self.objects.read().map_err(|_| KvError::internal("objects lock poisoned"))?;
+            let mut state = ObjectState { meta: meta.clone(), owner, owner_boot, authority_epoch: self.epoch() };
+            state.meta.owner = owner;
+            state.meta.owner_boot_id = owner_boot;
             if let Some(existing) = objects.get(&meta.object_id) {
                 if existing.meta.generation >= meta.generation {
-                    return Err(KvError::stale_generation("object generation not newer"));
+                    if existing.meta.content_digest != meta.content_digest {
+                        return Err(KvError::stale_generation("object generation not newer"));
+                    }
+                    if self.owner_is_current(&nodes, existing) {
+                        if existing.owner == owner {
+                            return Ok(());
+                        }
+                        return Err(KvError::stale_generation("object generation not newer"));
+                    }
+                    state.meta.generation = existing.meta.generation;
                 }
             }
-            objects.insert(meta.object_id, ObjectState {
-                meta: meta.clone(),
-                owner,
-                owner_boot,
-                authority_epoch: epoch,
-            });
+            self.check_quota(&objects, &state.meta)?;
+            state
+        };
+        self.commit_change(meta.object_id, Some(state))
+    }
+
+    /// Refuse an object that takes its namespace over the quota.
+    fn check_quota(&self, objects: &HashMap<ObjectId, ObjectState>, meta: &KvMetadata) -> KvResult<()> {
+        let quota = self.config.quota_for(&meta.namespace);
+        let (mut count, mut bytes, mut blocks) = (1u64, meta.byte_size, meta.block_count as u64);
+        for st in objects.values().filter(|st| st.meta.namespace == meta.namespace && st.meta.object_id != meta.object_id) {
+            count += 1;
+            bytes = bytes.saturating_add(st.meta.byte_size);
+            blocks = blocks.saturating_add(st.meta.block_count as u64);
         }
-        // Commit the prefix into the global index (reuse-safe key).
-        let _ = self.prefixes.commit(
-            &meta.namespace,
-            &meta.compat_key,
-            &prefix_tokens(meta),
-            meta.object_id,
-            meta.generation,
-            self.clock.epoch_secs(),
-        );
-        let _ = self.maybe_snapshot();
+        if count > quota.max_objects || bytes > quota.max_bytes || blocks > quota.max_blocks {
+            return Err(KvError::quota(meta.namespace.as_str(), "the object exceeds the quota"));
+        }
         Ok(())
     }
 
-    pub fn lookup(&self, namespace: &str, compat_key: &[u8; 32], tokens: &[Token]) -> Option<PrefixMatch> {
-        self.prefixes.longest_prefix(namespace, compat_key, tokens)
+    /// Make one change of the object table durable, then visible. The caller
+    /// holds the change lock.
+    fn commit_change(&self, object_id: ObjectId, state: Option<ObjectState>) -> KvResult<()> {
+        if self.snapshot_dir.is_some() {
+            let mut next = self.objects_list();
+            next.retain(|st| st.meta.object_id != object_id);
+            next.extend(state.clone());
+            self.write_snapshot(&next)?;
+        }
+        let mut objects = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
+        match state {
+            Some(st) => objects.insert(object_id, st),
+            None => objects.remove(&object_id),
+        };
+        Ok(())
     }
 
-    pub fn acquire_lease(&self, object_id: ObjectId, holder: NodeId, boot: u128, kind: LeaseKind, ttl: u64) -> KvResult<()> {
+    /// Index a registered object under the token sequence it was committed for.
+    /// The index is not part of the snapshot: it is rebuilt after a restart.
+    pub fn index_prefix(&self, tokens: &[Token], object_id: ObjectId) -> KvResult<()> {
+        let mut objects = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
+        let st = objects.get_mut(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
+        if st.meta.matches_tokens(tokens) == Some(false) {
+            return Err(KvError::rejected("the object was committed for another token sequence"));
+        }
+        let m = &mut st.meta;
+        let epoch = self.clock.epoch_secs();
+        m.prefix_id = Some(self.prefixes.commit(&m.namespace, &m.compat_key, tokens, object_id, m.generation, epoch)?);
+        Ok(())
+    }
+
+    /// Longest reusable prefix among the objects that have a current owner.
+    pub fn lookup(&self, namespace: &str, compat_key: &[u8; 32], tokens: &[Token]) -> Option<PrefixMatch> {
+        let nodes = self.nodes.read().ok()?;
+        let objects = self.objects.read().ok()?;
+        self.prefixes.longest_prefix_where(namespace, compat_key, tokens, |c| {
+            objects.get(&c.object_id).is_some_and(|st| self.owner_is_current(&nodes, st))
+        })
+    }
+
+    /// Forget an object that its owner retired.
+    pub fn retire_object(&self, object_id: ObjectId, caller: NodeId, caller_boot: u128) -> KvResult<()> {
+        let _change = self.change_lock.lock().map_err(|_| KvError::internal("change lock poisoned"))?;
+        let meta = self.owned_by(object_id, caller, caller_boot)?;
+        self.commit_change(object_id, None)?;
+        if let Some(prefix_id) = meta.prefix_id {
+            self.prefixes.remove(&meta.namespace, &meta.compat_key, prefix_id, object_id);
+        }
+        self.leases.drop_object(object_id);
+        Ok(())
+    }
+
+    /// Metadata of an object, if `caller` is its owner with current authority.
+    fn owned_by(&self, object_id: ObjectId, caller: NodeId, caller_boot: u128) -> KvResult<KvMetadata> {
+        let nodes = self.nodes.read().map_err(|_| KvError::internal("nodes lock poisoned"))?;
+        let objects = self.objects.read().map_err(|_| KvError::internal("objects lock poisoned"))?;
+        let st = objects.get(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
+        if st.authority_epoch != self.epoch() {
+            return Err(KvError::stale_authority("old authority epoch"));
+        }
+        if st.owner != caller || st.owner_boot != caller_boot {
+            return Err(KvError::unauthorized("not the current owner"));
+        }
+        require_current_boot(&nodes, caller, caller_boot)?;
+        Ok(st.meta.clone())
+    }
+
+    /// Grant a lease on an object to its owner. The id in the answer is needed
+    /// to release it.
+    pub fn acquire_lease(&self, object_id: ObjectId, holder: NodeId, boot: u128, kind: LeaseKind, ttl: u64) -> KvResult<Lease> {
         let epoch = self.epoch();
         // Authority: object must exist and be owned by this holder in this epoch.
         let nodes = self.nodes.read().map_err(|_| KvError::internal("nodes lock poisoned"))?;
@@ -216,8 +305,9 @@ impl Coordinator {
         // ...and the holder's boot must still be the registered one: a node
         // that re-registered left its previous boot without authority.
         require_current_boot(&nodes, holder, boot)?;
-        let _ = self.leases.acquire(object_id, holder, boot, kind, epoch, ttl, self.clock.as_ref())?;
-        Ok(())
+        // The leases of that boot must not block the current one.
+        self.leases.drop_replaced_boots(object_id, holder, boot);
+        self.leases.acquire(object_id, holder, boot, kind, epoch, ttl, self.clock.as_ref())
     }
 
     pub fn release_lease(&self, object_id: ObjectId, lease_id: crate::id::LeaseId, holder: NodeId, boot: u128) -> KvResult<()> {
@@ -237,6 +327,11 @@ impl Coordinator {
         self.objects.read().ok().and_then(|m| m.get(&object_id).map(|s| s.meta.clone()))
     }
 
+    /// Canonical generation of an object.
+    pub fn generation_of(&self, object_id: ObjectId) -> Option<Generation> {
+        self.objects.read().ok().and_then(|m| m.get(&object_id).map(|s| s.meta.generation))
+    }
+
     pub fn object_count(&self) -> usize {
         self.objects.read().map(|m| m.len()).unwrap_or(0)
     }
@@ -247,52 +342,122 @@ impl Coordinator {
 
     /// Apply a migration commit: transfer canonical ownership.
     pub fn migrate_commit(&self, object_id: ObjectId, new_owner: NodeId, new_owner_boot: u128, new_gen: Generation, caller: NodeId, caller_boot: u128) -> KvResult<()> {
-        let epoch = self.epoch();
+        let _change = self.change_lock.lock().map_err(|_| KvError::internal("change lock poisoned"))?;
+        // Neither side of an ownership change may be a boot that a later
+        // registration of the same node has replaced.
+        let mut meta = self.owned_by(object_id, caller, caller_boot)?;
         {
             let nodes = self.nodes.read().map_err(|_| KvError::internal("nodes lock poisoned"))?;
-            let mut objects = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
-            let st = objects.get_mut(&object_id).ok_or_else(|| KvError::not_found("object unknown"))?;
-            if st.authority_epoch != epoch {
-                return Err(KvError::stale_authority("old authority epoch"));
-            }
-            if st.owner != caller || st.owner_boot != caller_boot {
-                return Err(KvError::unauthorized("not the current owner"));
-            }
-            // Neither side of an ownership change may be a boot that a later
-            // registration of the same node has replaced.
-            require_current_boot(&nodes, caller, caller_boot)?;
             require_current_boot(&nodes, new_owner, new_owner_boot)?;
-            if new_gen.get() <= st.meta.generation.get() {
-                return Err(KvError::stale_generation("target generation not newer"));
-            }
-            st.owner = new_owner;
-            st.owner_boot = new_owner_boot;
-            st.meta.generation = new_gen;
-            st.authority_epoch = epoch;
         }
-        let _ = self.maybe_snapshot();
+        if new_gen.get() <= meta.generation.get() {
+            return Err(KvError::stale_generation("target generation not newer"));
+        }
+        self.require_no_readers(object_id, caller, caller_boot)?;
+        meta.generation = new_gen;
+        meta.owner = new_owner;
+        meta.owner_boot_id = new_owner_boot;
+        let (namespace, compat_key, prefix_id) = (meta.namespace.clone(), meta.compat_key, meta.prefix_id);
+        self.commit_change(object_id, Some(ObjectState { meta, owner: new_owner, owner_boot: new_owner_boot, authority_epoch: self.epoch() }))?;
+        if let Some(prefix_id) = prefix_id {
+            self.prefixes.set_generation(&namespace, &compat_key, prefix_id, object_id, new_gen);
+        }
+        // Leases end with the ownership they were granted for.
+        self.leases.drop_object(object_id);
         Ok(())
     }
 
-    fn maybe_snapshot(&self) -> KvResult<()> {
+    /// Refuse to move an object while its owner holds a read lease on it.
+    pub fn require_no_readers(&self, object_id: ObjectId, owner: NodeId, owner_boot: u128) -> KvResult<()> {
+        if self.leases.has_live(object_id, owner, owner_boot, LeaseKind::Read, self.clock.as_ref()) {
+            return Err(KvError::busy("object is actively leased"));
+        }
+        Ok(())
+    }
+
+    /// Serve the control plane on a listener. This blocks; run it in a thread.
+    pub fn serve(&self, listener: TcpListener) -> KvResult<()> {
+        crate::server::serve_connections(&listener, |stream| {
+            if let Ok(peer) = stream.peer_addr() {
+                let _ = crate::server::serve_connection(stream, |op, payload| self.answer(peer.ip(), op, payload));
+            }
+        })
+    }
+
+    /// Answer one request of a peer.
+    fn answer(&self, peer: IpAddr, op: crate::protocol::Op, payload: &[u8]) -> KvResult<Vec<u8>> {
+        use crate::protocol::*;
+        let mut b = crate::bytes::Buffer::new();
+        match op {
+            Op::Register => {
+                let m = decode_register(payload)?;
+                if m.listen_port == 0 {
+                    return Err(KvError::invalid_arg("the node has to name the port it listens on"));
+                }
+                b.u64(self.register(m.node_id, m.boot_id, SocketAddr::new(peer, m.listen_port), m.capabilities)?.epoch);
+            }
+            Op::Heartbeat => {
+                let m = decode_register(payload)?;
+                b.u64(self.heartbeat(m.node_id, m.boot_id)?);
+            }
+            Op::Lookup => {
+                let m = decode_lookup(payload)?;
+                let found = self.lookup(&m.namespace, &m.compat_key, &m.tokens);
+                return Ok(encode_lookup_result(&LookupResult {
+                    prefix_id: found.as_ref().map(|f| f.prefix_id.to_u64()),
+                    token_len: found.as_ref().map(|f| f.token_len).unwrap_or(0),
+                    object_ids: found.map(|f| f.candidates.iter().map(|c| c.object_id).collect()).unwrap_or_default(),
+                }));
+            }
+            Op::LeaseAcquire => {
+                let m = decode_lease_acquire(payload)?;
+                let kind = LeaseKind::from_code(m.kind).ok_or_else(|| KvError::protocol("bad lease kind"))?;
+                let lease = self.acquire_lease(m.object_id, m.holder, m.boot_id, kind, m.ttl)?;
+                b.u128(lease.id.to_u128());
+                b.u64(lease.expires_epoch);
+            }
+            Op::LeaseRelease => {
+                let m = decode_lease_release(payload)?;
+                self.release_lease(m.object_id, crate::id::LeaseId::from_u128(m.lease_id), m.holder, m.boot_id)?;
+            }
+            Op::MigrateCommit => {
+                let m = decode_migrate_commit(payload)?;
+                if m.authority_epoch != self.epoch() {
+                    return Err(KvError::stale_authority("old authority epoch"));
+                }
+                self.migrate_commit(m.object_id, m.new_owner, m.new_owner_boot, Generation::new(m.generation), m.caller, m.caller_boot)?;
+            }
+            Op::Status => {
+                b.len_str(&format!("epoch={} nodes={} objects={}", self.epoch(), self.nodes().len(), self.object_count()));
+            }
+            Op::Stats => {
+                let leases: usize = self.objects_list().iter().map(|st| self.lease_count(st.meta.object_id)).sum();
+                b.len_str(&format!("epoch={} nodes={} objects={} leases={}", self.epoch(), self.nodes().len(), self.object_count(), leases));
+            }
+            _ => return Err(KvError::unsupported(format!("the coordinator does not serve {:?}", op))),
+        }
+        Ok(b.into_vec())
+    }
+
+    fn write_snapshot(&self, objects: &[ObjectState]) -> KvResult<()> {
         let Some(dir) = &self.snapshot_dir else { return Ok(()); };
-        let _writer = self.snapshot_lock.lock().map_err(|_| KvError::internal("snapshot lock poisoned"))?;
-        let epoch = self.epoch();
-        let objects = self.objects.read().map(|m| m.values().cloned().collect::<Vec<_>>()).unwrap_or_default();
-        crate::persistence::atomic_write(&dir.join("coordinator.snapshot"), &encode_snapshot(epoch, &objects))
+        crate::persistence::atomic_write(&dir.join("coordinator.snapshot"), &encode_snapshot(self.epoch(), objects)?)
     }
 
     fn recover_from_snapshot(&mut self) -> KvResult<()> {
         let Some(dir) = &self.snapshot_dir else { return Ok(()); };
         let path = dir.join("coordinator.snapshot");
-        if !path.exists() {
-            return Ok(());
-        }
-        let data = std::fs::read(&path).map_err(|e| KvError::io(format!("read snapshot: {}", e)))?;
+        let data = match crate::persistence::read_file(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(KvError::io(format!("read snapshot: {}", e))),
+        };
         let (epoch, objects) = decode_snapshot(&data)?;
         self.epoch.store(epoch, Ordering::SeqCst);
         let mut map = self.objects.write().map_err(|_| KvError::internal("objects lock poisoned"))?;
-        for st in objects {
+        for mut st in objects {
+            // The prefix index is not durable.
+            st.meta.prefix_id = None;
             map.insert(st.meta.object_id, st);
         }
         Ok(())
@@ -301,18 +466,25 @@ impl Coordinator {
 
 const SNAPSHOT_VERSION: u32 = 1;
 
-fn encode_snapshot(epoch: u64, objects: &[ObjectState]) -> Vec<u8> {
+fn encode_snapshot(epoch: u64, objects: &[ObjectState]) -> KvResult<Vec<u8>> {
+    if objects.len() > crate::persistence::MAX_ENTRIES {
+        return Err(KvError::capacity("the coordinator holds too many objects"));
+    }
     let mut b = crate::bytes::Buffer::new();
     b.u32(SNAPSHOT_VERSION);
     b.u64(epoch);
     b.u32(objects.len() as u32);
     for st in objects {
-        b.len_bytes(&st.meta.encode());
+        let meta = st.meta.encode();
+        if meta.len() > crate::protocol::MAX_FRAME_PAYLOAD {
+            return Err(KvError::invalid_arg("object metadata is too large"));
+        }
+        b.len_bytes(&meta);
         b.u64(st.owner.to_u64());
         b.u128(st.owner_boot);
         b.u64(st.authority_epoch);
     }
-    b.into_vec()
+    Ok(b.into_vec())
 }
 
 fn decode_snapshot(data: &[u8]) -> KvResult<(u64, Vec<ObjectState>)> {
@@ -323,10 +495,10 @@ fn decode_snapshot(data: &[u8]) -> KvResult<(u64, Vec<ObjectState>)> {
     }
     let epoch = c.u64()?;
     let n = c.u32()? as usize;
-    if n > crate::bytes::MAX_NODES * 256 {
+    if n > crate::persistence::MAX_ENTRIES {
         return Err(KvError::protocol("snapshot object count exceeds bound"));
     }
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::new();
     for _ in 0..n {
         let meta = KvMetadata::decode(&c.len_bytes(crate::protocol::MAX_FRAME_PAYLOAD)?)?;
         let owner = NodeId::from_u64(c.u64()?);
@@ -336,13 +508,6 @@ fn decode_snapshot(data: &[u8]) -> KvResult<(u64, Vec<ObjectState>)> {
     }
     c.finish()?;
     Ok((epoch, out))
-}
-
-/// Reconstruct the token sequence used to index a committed object. Because
-/// metadata does not store the full token list, the prefix index on the
-/// coordinator is advisory; exact prefix reuse validation is done at the node.
-fn prefix_tokens(_meta: &KvMetadata) -> Vec<Token> {
-    Vec::new()
 }
 
 #[cfg(test)]
@@ -422,6 +587,92 @@ mod tests {
         c.register_object(&other, NodeId(1), 0xbb).unwrap();
         c.acquire_lease(other.object_id, NodeId(1), 0xbb, LeaseKind::Write, 60).unwrap();
         assert_eq!(c.owner_of(other.object_id).map(|(n, b, _)| (n, b)), Some((NodeId(1), 0xbb)));
+    }
+
+    #[test]
+    fn a_granted_lease_can_be_released() {
+        let c = coord();
+        c.register(NodeId(1), 0xaa, addr(7000), vec![]).unwrap();
+        let obj = committed(4);
+        c.register_object(&obj, NodeId(1), 0xaa).unwrap();
+        let lease = c.acquire_lease(obj.object_id, NodeId(1), 0xaa, LeaseKind::Read, 60).unwrap();
+        assert!(c.is_leased(obj.object_id));
+        assert!(c.release_lease(obj.object_id, lease.id, NodeId(1), 0xbb).is_err());
+        c.release_lease(obj.object_id, lease.id, NodeId(1), 0xaa).unwrap();
+        assert!(!c.is_leased(obj.object_id));
+    }
+
+    #[test]
+    fn leases_end_with_the_ownership() {
+        use crate::error::ErrorKind;
+        let c = coord();
+        c.register(NodeId(1), 0xaa, addr(7000), vec![]).unwrap();
+        c.register(NodeId(2), 0xcc, addr(7001), vec![]).unwrap();
+        let obj = committed(5);
+        let id = obj.object_id;
+        c.register_object(&obj, NodeId(1), 0xaa).unwrap();
+        let read = c.acquire_lease(id, NodeId(1), 0xaa, LeaseKind::Read, 60).unwrap();
+        c.acquire_lease(id, NodeId(1), 0xaa, LeaseKind::Write, 60).unwrap();
+        let moved = || c.migrate_commit(id, NodeId(2), 0xcc, Generation::new(2), NodeId(1), 0xaa);
+        assert_eq!(moved().unwrap_err().kind(), ErrorKind::Busy);
+        c.release_lease(id, read.id, NodeId(1), 0xaa).unwrap();
+        moved().unwrap();
+        assert_eq!(c.lease_count(id), 0);
+        c.acquire_lease(id, NodeId(2), 0xcc, LeaseKind::Write, 60).unwrap();
+    }
+
+    #[test]
+    fn requests_of_a_peer_reach_the_coordinator() {
+        use crate::error::ErrorKind;
+        use crate::protocol::*;
+        let c = coord();
+        let peer: IpAddr = "10.1.2.3".parse().unwrap();
+        let msg = |boot_id, listen_port| encode_register(&RegisterMsg { node_id: NodeId(1), boot_id, listen_port, capabilities: vec![] });
+        c.answer(peer, Op::Register, &msg(0xaa, 7300)).unwrap();
+        // The node is reachable where its request came from.
+        assert_eq!(c.node(NodeId(1)).unwrap().addr, "10.1.2.3:7300".parse().unwrap());
+        assert_eq!(c.answer(peer, Op::Register, &msg(0xaa, 0)).unwrap_err().kind(), ErrorKind::InvalidArgument);
+        assert_eq!(c.answer(peer, Op::Heartbeat, &msg(0xbb, 7300)).unwrap_err().kind(), ErrorKind::StaleAuthority);
+        c.register(NodeId(2), 0xcc, addr(7001), vec![]).unwrap();
+
+        let mut obj = committed(6);
+        obj.token_count = 2;
+        let id = obj.object_id;
+        c.register_object(&obj, NodeId(1), 0xaa).unwrap();
+        c.index_prefix(&[4, 5], id).unwrap();
+        let lookup = encode_lookup(&LookupMsg { namespace: "ns".into(), compat_key: obj.compat_key, tokens: vec![4, 5, 6] });
+        let found = decode_lookup_result(&c.answer(peer, Op::Lookup, &lookup).unwrap()).unwrap();
+        assert_eq!((found.token_len, found.object_ids), (2, vec![id]));
+
+        let acquire = encode_lease_acquire(&LeaseAcquireMsg { object_id: id, holder: NodeId(1), boot_id: 0xaa, kind: LeaseKind::Read.code(), ttl: 60 });
+        let granted = c.answer(peer, Op::LeaseAcquire, &acquire).unwrap();
+        let lease_id = crate::bytes::Cursor::new(&granted).u128().unwrap();
+        assert_eq!(c.lease_count(id), 1);
+        let commit = |authority_epoch| encode_migrate_commit(&MigrateCommitMsg {
+            object_id: id, caller: NodeId(1), caller_boot: 0xaa, new_owner: NodeId(2), new_owner_boot: 0xcc, generation: 2, authority_epoch,
+        });
+        assert_eq!(c.answer(peer, Op::MigrateCommit, &commit(c.epoch())).unwrap_err().kind(), ErrorKind::Busy);
+        let release = encode_lease_release(&LeaseReleaseMsg { object_id: id, lease_id, holder: NodeId(1), boot_id: 0xaa });
+        c.answer(peer, Op::LeaseRelease, &release).unwrap();
+        assert_eq!(c.answer(peer, Op::MigrateCommit, &commit(c.epoch() - 1)).unwrap_err().kind(), ErrorKind::StaleAuthority);
+        c.answer(peer, Op::MigrateCommit, &commit(c.epoch())).unwrap();
+        assert_eq!(c.owner_of(id).map(|(n, _, _)| n), Some(NodeId(2)));
+        let stats = c.answer(peer, Op::Stats, b"").unwrap();
+        assert!(crate::bytes::Cursor::new(&stats).len_str(4096).unwrap().contains("objects=1 leases=0"));
+        assert_eq!(c.answer(peer, Op::FetchBlocks, b"").unwrap_err().kind(), ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn a_retired_object_is_forgotten() {
+        let c = coord();
+        c.register(NodeId(1), 0xaa, addr(7000), vec![]).unwrap();
+        let obj = committed(7);
+        c.register_object(&obj, NodeId(1), 0xaa).unwrap();
+        c.index_prefix(&[], obj.object_id).unwrap();
+        assert!(c.retire_object(obj.object_id, NodeId(2), 0xcc).is_err());
+        c.retire_object(obj.object_id, NodeId(1), 0xaa).unwrap();
+        assert_eq!(c.object_count(), 0);
+        assert_eq!(c.prefixes.groups(), 0);
     }
 
     #[test]

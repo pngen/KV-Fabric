@@ -6,8 +6,7 @@
 //! success before the durability boundary is crossed.
 
 use std::collections::HashMap;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::RwLock;
 
 use crate::error::{KvError, KvResult};
@@ -88,17 +87,21 @@ impl TierStore for HostStore {
     }
 }
 
-/// A persistent filesystem store with atomic durable writes.
+/// A persistent filesystem store with atomic durable writes. One store owns
+/// its directory.
 pub struct StorageStore {
     root: PathBuf,
     capacity: u64,
+    writer: std::sync::Mutex<()>,
 }
 
 impl StorageStore {
     pub fn new(root: impl Into<PathBuf>, capacity: u64) -> KvResult<StorageStore> {
         let root: PathBuf = root.into();
         std::fs::create_dir_all(&root).map_err(|e| KvError::io(format!("cannot create storage root {}: {}", root.display(), e)))?;
-        Ok(StorageStore { root, capacity })
+        // What an interrupted write left behind would count as used forever.
+        crate::persistence::sweep_temp_files(&root);
+        Ok(StorageStore { root, capacity, writer: std::sync::Mutex::new(()) })
     }
 
     fn path_for(&self, key: &[u8]) -> PathBuf {
@@ -107,8 +110,8 @@ impl StorageStore {
         self.root.join(hex)
     }
 
-    fn used(&self, _root: &Path) -> u64 {
-        // Sum of stored file sizes (best effort; not cached).
+    /// Sum of stored file sizes (best effort; not cached).
+    fn stored_bytes(&self) -> u64 {
         match std::fs::read_dir(&self.root) {
             Ok(entries) => entries
                 .filter_map(|e| e.ok())
@@ -128,39 +131,27 @@ impl TierStore for StorageStore {
         self.capacity
     }
     fn used(&self) -> u64 {
-        self.used(&self.root)
+        self.stored_bytes()
     }
     fn write(&self, key: &[u8], payload: &[u8]) -> KvResult<()> {
-        if self.used(&self.root) + payload.len() as u64 > self.capacity {
+        // One writer at a time, so two writes cannot both pass the check.
+        let _writer = self.writer.lock().map_err(|_| KvError::internal("storage lock poisoned"))?;
+        let path = self.path_for(key);
+        let replaced = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if self.stored_bytes().saturating_sub(replaced).saturating_add(payload.len() as u64) > self.capacity {
             return Err(KvError::capacity("storage tier capacity exceeded"));
         }
-        let path = self.path_for(key);
-        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-        // Write temp, fsync, then rename to the final path (atomic on Windows
-        // and POSIX for same-volume renames).
-        let mut f = std::fs::File::create(&tmp).map_err(|e| KvError::io(format!("create temp: {}", e)))?;
-        f.write_all(payload).map_err(|e| KvError::io(format!("write temp: {}", e)))?;
-        f.sync_all().map_err(|e| KvError::io(format!("fsync temp: {}", e)))?;
-        drop(f);
-        std::fs::rename(&tmp, &path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            KvError::io(format!("rename temp to final: {}", e))
-        })?;
-        // Best-effort directory sync so the rename is durable.
-        let _ = std::fs::File::open(&self.root).and_then(|d| d.sync_all());
-        Ok(())
+        crate::persistence::atomic_write(&path, payload)
     }
     fn read(&self, key: &[u8]) -> KvResult<Vec<u8>> {
         let path = self.path_for(key);
-        let data = std::fs::read(&path).map_err(|e| KvError::io(format!("read {}: {}", path.display(), e)))?;
-        Ok(data)
+        crate::persistence::read_file(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => KvError::not_found("stored object not present"),
+            _ => KvError::io(format!("read {}: {}", path.display(), e)),
+        })
     }
     fn remove(&self, key: &[u8]) -> KvResult<()> {
-        let path = self.path_for(key);
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(|e| KvError::io(format!("remove: {}", e)))?;
-        }
-        Ok(())
+        crate::persistence::remove_file(&self.path_for(key)).map_err(|e| KvError::io(format!("remove: {}", e)))
     }
     fn exists(&self, key: &[u8]) -> bool {
         self.path_for(key).exists()

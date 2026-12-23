@@ -6,7 +6,9 @@
 //! recoverable, and retry is only attempted where idempotency is proven.
 
 use crate::coordinator::Coordinator;
+use crate::error::KvError;
 use crate::id::{Generation, NodeId, ObjectId};
+use crate::lifecycle::PersistenceState;
 use crate::node::NodeRuntime;
 
 /// The result of a migration.
@@ -40,8 +42,9 @@ pub fn migrate(
     object_id: ObjectId,
 ) -> Result<MigrationResult, MigrationError> {
     // 1. PLAN + RESERVE: confirm the caller is the current owner in the current
-    //    epoch, and the destination is not the source.
-    let (owner, owner_boot, epoch) = coord.owner_of(object_id)
+    //    epoch, the destination is not the source, and nobody reads the object.
+    let fail = |stage: &'static str| move |e: KvError| MigrationError::new(stage, e.message);
+    let (owner, owner_boot, _) = coord.owner_of(object_id)
         .ok_or_else(|| MigrationError::new("plan", "no authoritative owner".into()))?;
     if owner != caller_node || owner_boot != caller_boot {
         return Err(MigrationError::new("plan", "caller is not the owner".into()));
@@ -49,34 +52,49 @@ pub fn migrate(
     if source.id() == destination.id() {
         return Err(MigrationError::new("plan", "source and destination are the same node".into()));
     }
+    coord.require_no_readers(object_id, caller_node, caller_boot).map_err(fail("plan"))?;
     let meta = coord.object_metadata(object_id)
         .ok_or_else(|| MigrationError::new("plan", "object metadata missing".into()))?;
+    let durable = source.object_metadata(object_id).is_some_and(|m| m.persistence == PersistenceState::Durable);
 
     // 2. TRANSFER: export blocks from the source and import (reserve + stage at
     //    destination). Destination is staged, not yet authoritative.
-    let blocks = source.export_blocks(object_id)
-        .map_err(|e| MigrationError::new("transfer", e.message.clone()))?;
+    let blocks = source.export_blocks(object_id).map_err(fail("transfer"))?;
     if blocks.is_empty() && meta.block_count > 0 {
         return Err(MigrationError::new("transfer", "source has no resident blocks".into()));
     }
-    destination.import_object(&meta, blocks)
-        .map_err(|e| MigrationError::new("transfer", e.message.clone()))?;
+    let had_replica = destination.object_metadata(object_id).is_some();
+    destination.import_object(&meta, blocks).map_err(fail("transfer"))?;
 
-    // 3. VERIFY: recompute the content digest at the destination.
-    destination.verify(object_id)
-        .map_err(|e| MigrationError::new("verify", e.message.clone()))?;
-
+    // 3. VERIFY: recompute the content digest at the destination, and give the
+    //    object the durability it has at the source.
     // 4. COMMIT: transfer canonical ownership to the destination with a bumped
     //    generation, through the coordinator authority.
-    let old_gen = meta.generation;
-    let new_gen = old_gen.next();
-    coord.migrate_commit(object_id, destination.id(), destination.boot_id, new_gen, caller_node, caller_boot)
-        .map_err(|e| MigrationError::new("commit", e.message.clone()))?;
+    let new_gen = meta.generation.next();
+    let committed = destination.verify(object_id).map_err(fail("verify"))
+        .and_then(|()| if durable { destination.persist(object_id).map_err(fail("persist")) } else { Ok(()) })
+        .and_then(|()| coord.migrate_commit(object_id, destination.id(), destination.boot_id, new_gen, caller_node, caller_boot).map_err(fail("commit")));
+    if let Err(e) = committed {
+        // The source stays the owner, so the staged copy is taken back.
+        if !had_replica {
+            let _ = destination.retire(object_id);
+        }
+        return Err(e);
+    }
 
-    // 5. RETIRE old authority: the source may now drop the authoritative copy
-    //    (it becomes a replica at best).
-    let _ = source.reclaim(object_id);
-    let _ = epoch;
+    // The destination has the object now. What follows cannot undo that: a
+    // durable copy that still names the old generation is accepted again by its
+    // content digest.
+    let _ = destination.adopt_generation(object_id, new_gen);
+    if let Some(tokens) = source.indexed_tokens(object_id) {
+        let _ = destination.index_prefix(&meta.namespace, &meta.compat_key, &tokens, object_id);
+    }
+
+    // 5. RETIRE old authority: the source drops its copy, the durable one too.
+    //    Otherwise it would recover the object as its own after a restart.
+    if source.retire(object_id).is_err() {
+        let _ = source.reclaim(object_id);
+    }
     Ok(MigrationResult { object_id, new_owner: destination.id(), new_generation: new_gen })
 }
 

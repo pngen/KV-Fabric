@@ -44,6 +44,7 @@ The crate is a self-contained, dependency-free Rust library plus a `kvfabric` bi
 | `protocol` | Framed TCP control-plane codec |
 | `coordinator` | Authority epochs, node registry, ownership, leases, quotas, durable snapshot |
 | `node` | Local runtime: residency, transfers, eviction, recovery, serve |
+| `server` | Accept loop and per-connection limits of coordinator and node |
 | `migration`, `replica` | Migration sequence and replica validity |
 | `api`, `cli`, `bench` | Public facade, CLI, in-process benchmark suite |
 ## Supported tiers
@@ -105,7 +106,7 @@ The CLI also manipulates a durable per-directory store, so a create in one invoc
 + Optional: CUDA (12.x or newer) to enable the cuda feature. The CUDA runtime library is loaded dynamically, so no link-time CUDA dependency is required.
 ## Testing
 
-`cargo test` runs the full suite: 94 unit tests, 10 integration tests, and a real multi-process coordinator+node TCP test. It covers property, concurrency, persistence, corruption, failure, and recovery behavior.
+`cargo test` runs the full suite: 128 unit tests, 10 integration tests, 36 hardening tests, and a real multi-process coordinator+node TCP test. It covers property, concurrency, persistence, corruption, failure, and recovery behavior.
 
 ## License
 
